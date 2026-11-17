@@ -56,6 +56,13 @@ function _M.prometheus(s)
     lines[#lines + 1] = "# HELP surge_decisions Active decisions."
     lines[#lines + 1] = "# TYPE surge_decisions gauge"
     lines[#lines + 1] = "surge_decisions " .. num(s.decisions)
+    lines[#lines + 1] = "# HELP surge_dict_failed_total Shared-dict operations that failed. Limits fail open and worker windows are retained."
+    lines[#lines + 1] = "# TYPE surge_dict_failed_total counter"
+    local degraded = s.degraded or {}
+    for _, op in ipairs({ "lock", "write", "flush" }) do
+        lines[#lines + 1] = string.format(
+            'surge_dict_failed_total{op="%s"} %s', op, num(degraded[op]))
+    end
     lines[#lines + 1] = "# HELP surge_feed_networks Networks loaded from a feed."
     lines[#lines + 1] = "# TYPE surge_feed_networks gauge"
     local feeds = s.feeds or {}

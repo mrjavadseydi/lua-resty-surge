@@ -38,18 +38,27 @@ end
 
 -- Do not yield while holding the lock: protect() uses worker-local scratch.
 -- Contention rejects this request without adding debt. A full dict fails open.
+-- Second return names the dict operation that failed, so the caller can count
+-- it. Contention is not a failure: it is the designed deny.
 function _M.shared(dict, key, now, interval, tau, ttl)
     local lock = key .. ":lock"
     local locked, err = dict:safe_add(lock, true, 1)
     if not locked then
-        return err ~= "exists"
+        if err == "exists" then
+            return false
+        end
+        return true, "lock"
     end
     local allow, tat = _M.check(dict:get(key), now, interval, tau)
+    local failed
     if allow then
-        dict:safe_set(key, tat, ttl)
+        local ok = dict:safe_set(key, tat, ttl)
+        if not ok then
+            failed = "write"
+        end
     end
     dict:delete(lock)
-    return allow
+    return allow, failed
 end
 
 return _M

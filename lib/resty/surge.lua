@@ -69,6 +69,8 @@ local secret_cur, secret_prev
 local secret_ver, secret_prev_ver = 0, 0
 local stats_allowed, stats_limited, stats_challenged, stats_blocked = 0, 0, 0, 0
 local stats_reasons = {}
+local stats_degraded = {}
+local flush_reported = 0
 local stats_log_at = 0
 local name_retry = {}
 
@@ -270,6 +272,23 @@ local function flush_stats()
         pending[#pending + 1] = reason
     end
     remember_reasons(pending)
+    if next(stats_degraded) then
+        for op, n in pairs(stats_degraded) do
+            shared:incr("m:degraded:" .. op, n, 0)
+        end
+        stats_degraded = {}
+        log.limited("gcra-degraded", ngx.ERR,
+            "surge: rate-limit dict unwritable; limits are failing open")
+    end
+    -- sync.tick runs after this, so a failed flush is reported one tick late.
+    local failed = state and state.flush_failed or 0
+    if failed > flush_reported then
+        shared:incr("m:degraded:flush", failed - flush_reported, 0)
+        flush_reported = failed
+        log.limited("flush-degraded", ngx.ERR,
+            "surge: worker flush failed: " .. (state.flush_err or "?")
+            .. "; window retained")
+    end
     log_window()
 end
 
@@ -465,6 +484,8 @@ local function publish(snap, snap_sig)
     return true
 end
 
+-- A guessable key is worse than no key: anyone who can reconstruct it can
+-- mint a cookie for any subnet. Never fall back to the clock and pid.
 local function new_secret()
     local ok, random = pcall(require, "resty.random")
     if ok and random.bytes then
@@ -473,7 +494,15 @@ local function new_secret()
             return sha.hex(raw)
         end
     end
-    return sha.hex(sha.sha256(tostring(ngx.now()) .. ":" .. tostring(ngx.worker.pid())))
+    local f = io.open("/dev/urandom", "rb")
+    if f then
+        local raw = f:read(32)
+        f:close()
+        if raw and #raw == 32 then
+            return sha.hex(raw)
+        end
+    end
+    return nil
 end
 
 local function load_secrets()
@@ -495,7 +524,13 @@ local function ensure_secret()
         load_secrets()
         return
     end
-    if shared:add("pow:cur", new_secret()) then
+    local secret = new_secret()
+    if not secret then
+        log.limited("pow_secret", ngx.ERR,
+            "surge: no secure randomness available; proof-of-work cookies are disabled")
+        return
+    end
+    if shared:add("pow:cur", secret) then
         shared:set("pow:at", ngx.now())
         shared:set("pow:ver", 1)
         shared:set("pow:prev_ver", 0)
@@ -509,13 +544,21 @@ local function maybe_rotate_secret(now)
     if now - at < every then
         return
     end
+    -- Generate before moving the current key to prev, so a failed read
+    -- cannot leave prev pointing at a key that is no longer current.
+    local fresh = new_secret()
+    if not fresh then
+        log.limited("pow_secret", ngx.ERR,
+            "surge: secret rotation skipped, no secure randomness available")
+        return
+    end
     local cur = shared:get("pow:cur")
     local ver = shared:get("pow:ver") or 1
     if cur then
         shared:set("pow:prev", cur)
         shared:set("pow:prev_ver", ver)
     end
-    shared:set("pow:cur", new_secret())
+    shared:set("pow:cur", fresh)
     shared:set("pow:at", now)
     shared:incr("pow:ver", 1, 0)
     load_secrets()
@@ -1017,9 +1060,12 @@ local function limit_denied(dec)
         rate = 0.001
     end
     local interval, tau = gcra.params(rate, cfg.params.gcra_burst)
-    if gcra.shared(shared, "rl:" .. (dec.incident or ""), ngx.now(), interval, tau,
-        cfg.params.ttl_base)
-    then
+    local allow, failed = gcra.shared(shared, "rl:" .. (dec.incident or ""),
+        ngx.now(), interval, tau, cfg.params.ttl_base)
+    if failed then
+        stats_degraded[failed] = (stats_degraded[failed] or 0) + 1
+    end
+    if allow then
         return nil
     end
     return dec, 429
@@ -1511,6 +1557,12 @@ function _M.protect()
         ngx.status = 403
         ngx.header["Content-Type"] = "text/html; charset=utf-8"
         ngx.header["Cache-Control"] = "no-store"
+        -- The inline bootstrap and the same-origin proof script only. No
+        -- external load, no framing, no form post to another origin.
+        ngx.header["Content-Security-Policy"] =
+            "default-src 'none'; script-src 'self' 'unsafe-inline'; "
+            .. "connect-src 'self'; base-uri 'none'; form-action 'self'; "
+            .. "frame-ancestors 'none'"
         ngx.print(status or "")
         return ngx.exit(403)
     end
@@ -1719,6 +1771,14 @@ function _M.status()
     end
 
     local dict = state and state.dict
+    local degraded
+    if dict then
+        degraded = {
+            lock = dict:get("m:degraded:lock") or 0,
+            write = dict:get("m:degraded:write") or 0,
+            flush = dict:get("m:degraded:flush") or 0,
+        }
+    end
     if ngx.var.arg_format == "prometheus" then
         local reasons = {}
         if dict then
@@ -1739,6 +1799,7 @@ function _M.status()
                 blocked = dict and dict:get("m:blocked") or 0,
             },
             reasons = reasons,
+            degraded = degraded,
         }))
         return
     end
@@ -1768,6 +1829,7 @@ function _M.status()
         worker = state and state.id or nil,
         shared_free = dict and dict:free_space() or nil,
         shared_capacity = dict and dict:capacity() or nil,
+        degraded = degraded,
         feeds = box.feed_report,
     }
     ngx.print(cjson.encode(body))

@@ -54,7 +54,7 @@ local function r32(s, i)
     return a + b * 256 + c * 65536 + d * 16777216, i + 4
 end
 
-function _M.encode_topk(tk, scale, total)
+function _M.encode_topk(tk, scale, total, seq, ticks)
     scale = scale or 1
     total = total or 0
     -- total is the raw sketch count for the window. The leader multiplies
@@ -69,6 +69,10 @@ function _M.encode_topk(tk, scale, total)
         parts[#parts + 1] = u32(e.count)
         parts[#parts + 1] = u32(e.error)
     end
+    -- Trailing, so a leader running the previous version still reads the
+    -- entries: it stops after the last one and ignores what follows.
+    parts[#parts + 1] = u32(seq or 0)
+    parts[#parts + 1] = u32(ticks or 1)
     return table.concat(parts)
 end
 
@@ -101,11 +105,16 @@ function _M.decode_topk(blob)
         end
         items[k] = { key = key, count = count * scale, error = errn * scale }
     end
-    return items, scale, total * scale
+    local seq, ticks
+    if i + 7 <= #blob then
+        seq = r32(blob, i)
+        ticks = r32(blob, i + 4)
+    end
+    return items, scale, total * scale, seq, ticks
 end
 
-local function flush_one(dict, key, tk, scale, total, ttl)
-    local blob = _M.encode_topk(tk, scale, total)
+local function flush_one(dict, key, tk, scale, total, ttl, seq, ticks)
+    local blob = _M.encode_topk(tk, scale, total, seq, ticks)
     -- safe_set does not evict someone else's decision to make room. The TTL
     -- drops a stuck worker's last window instead of merging it every tick.
     local ok, err = dict:safe_set(key, blob, ttl)
@@ -154,31 +163,43 @@ local function lead(dict, pid, ttl)
     return false
 end
 
-local function merge_dim(dict, nworkers, suffix, into, totals, samples)
+local function merge_dim(dict, nworkers, suffix, into, totals, samples, seen)
     local total, raw = 0, 0
     for id = 0, nworkers - 1 do
-        local blob = dict:get("w" .. id .. ":" .. suffix)
+        local slot = "w" .. id .. ":" .. suffix
+        local blob = dict:get(slot)
         if blob then
-            local items, scale, dim_total = _M.decode_topk(blob)
-            if dim_total then
-                total = total + dim_total
-                raw = raw + dim_total / scale
-            end
-            if items then
-                for i = 1, #items do
-                    local it = items[i]
-                    local prev = into[it.key]
-                    if prev then
-                        prev.count = prev.count + it.count
-                        if it.error > prev.error then
-                            prev.error = it.error
+            local items, scale, dim_total, seq, ticks = _M.decode_topk(blob)
+            -- A worker that missed a tick leaves its last blob in place for
+            -- up to four ticks. Merging it again counts the same requests
+            -- twice and reads as traffic that never stopped.
+            local stale = seq ~= nil and seen[slot] == seq
+            if not stale then
+                seen[slot] = seq
+                -- A retained window covers several ticks; the analyzer
+                -- divides by one, so normalize back to a per-tick count.
+                local per = (ticks and ticks > 0) and (1 / ticks) or 1
+                if dim_total then
+                    total = total + dim_total * per
+                    raw = raw + (dim_total / scale) * per
+                end
+                if items then
+                    for i = 1, #items do
+                        local it = items[i]
+                        local count, errn = it.count * per, it.error * per
+                        local prev = into[it.key]
+                        if prev then
+                            prev.count = prev.count + count
+                            if errn > prev.error then
+                                prev.error = errn
+                            end
+                        else
+                            into[it.key] = {
+                                key = it.key,
+                                count = count,
+                                error = errn,
+                            }
                         end
-                    else
-                        into[it.key] = {
-                            key = it.key,
-                            count = it.count,
-                            error = it.error,
-                        }
                     end
                 end
             end
@@ -199,13 +220,23 @@ function _M.tick(state)
         if d.sketch_total then
             total = d.sketch_total(d.sketch) or 0
         end
-        local err = flush_one(dict, d.slot, d.topk, scale, total, state.tick * 4)
+        d.seq = (d.seq or 0) + 1
+        d.pending = (d.pending or 0) + 1
+        local err = flush_one(dict, d.slot, d.topk, scale, total,
+            state.tick * 4, d.seq, d.pending)
         if err then
-            ngx.log(ngx.ERR, "surge: flush ", d.slot, " failed: ", err)
-        end
-        d.topk_reset(d.topk)
-        if d.sketch then
-            d.sketch_rotate(d.sketch)
+            -- Keep the window. Resetting here would publish nothing, the
+            -- leader would merge zeros, and a flood would read as no traffic.
+            -- The caller reports the counter; logging here would need ngx on
+            -- a path the unit runner exercises without it.
+            state.flush_failed = (state.flush_failed or 0) + 1
+            state.flush_err = err
+        else
+            d.pending = 0
+            d.topk_reset(d.topk)
+            if d.sketch then
+                d.sketch_rotate(d.sketch)
+            end
         end
     end
 
@@ -224,10 +255,11 @@ function _M.tick(state)
 
     local merged = {}
     local totals, samples = {}, {}
+    state.seen = state.seen or {}
     for i = 1, #dims do
         local d = dims[i]
         local acc = {}
-        merge_dim(dict, state.nworkers, d.suffix, acc, totals, samples)
+        merge_dim(dict, state.nworkers, d.suffix, acc, totals, samples, state.seen)
         merged[d.suffix] = acc
     end
     merged._totals = totals

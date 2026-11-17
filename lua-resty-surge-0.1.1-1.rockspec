@@ -12,6 +12,10 @@ description = {
 }
 dependencies = {
     "lua >= 5.1",
+    -- Required at module load: resty.lrucache backs the solved-cookie cache.
+    "lua-resty-lrucache",
+    -- ngx.process (privileged agent) and resty.random (cookie secret).
+    "lua-resty-core",
 }
 build = {
     type = "builtin",

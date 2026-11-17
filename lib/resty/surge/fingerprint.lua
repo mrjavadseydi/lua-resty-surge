@@ -9,6 +9,7 @@
 
 local bit = require "bit"
 local clear = require "table.clear"
+local sha = require "resty.surge.sha256"
 local byte = string.byte
 local find, sub, lower = string.find, string.sub, string.lower
 local band, bxor, rshift = bit.band, bit.bxor, bit.rshift
@@ -70,10 +71,6 @@ if ngx and ngx.crc32_short then
     _M.crc32 = ngx.crc32_short
 end
 
-local function hex8(n)
-    return string.format("%08x", n)
-end
-
 -- Header names, User-Agents, language tags and methods repeat across
 -- requests, and the work on them (lower, gsub, format) is what the JIT
 -- cannot compile. A client that varies them only refills the table; past
@@ -99,8 +96,13 @@ local name_code = memo(function(name)
     return CODE[lower(name)] or false
 end)
 
+-- CRC-32 is affine over GF(2): a UA colliding with a benign one can be solved
+-- for, not searched for, and the attacker inherits that fingerprint. Truncated
+-- SHA-256 has no such structure. Still 8 hex chars, so the key layout is unchanged.
 local ua_hash = memo(function(ua)
-    return hex8(_M.crc32(ua))
+    local d = sha.sha256(ua)
+    return string.format("%02x%02x%02x%02x",
+        byte(d, 1), byte(d, 2), byte(d, 3), byte(d, 4))
 end)
 
 local first_lang = memo(function(s)

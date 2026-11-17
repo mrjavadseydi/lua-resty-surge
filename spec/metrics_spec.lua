@@ -18,6 +18,22 @@ describe("prometheus", function()
         assert(not text:find("10.1.2.3", 1, true))
         assert(not text:find("ip=", 1, true))
     end)
+
+    it("always exports the dict-failure series, even at zero", function()
+        local text = metrics.prometheus({ mode = "normal" })
+        assert(text:find('surge_dict_failed_total{op="lock"} 0', 1, true))
+        assert(text:find('surge_dict_failed_total{op="write"} 0', 1, true))
+        assert(text:find('surge_dict_failed_total{op="flush"} 0', 1, true))
+        text = metrics.prometheus({
+            mode = "attack",
+            degraded = { lock = 2, write = 7, flush = 1 },
+        })
+        assert(text:find('surge_dict_failed_total{op="lock"} 2', 1, true))
+        assert(text:find('surge_dict_failed_total{op="write"} 7', 1, true))
+        assert(text:find('surge_dict_failed_total{op="flush"} 1', 1, true))
+        -- A fixed op list: an unexpected key cannot mint a new label.
+        assert(not text:find('op="other"', 1, true))
+    end)
 end)
 
 describe("kernel export", function()

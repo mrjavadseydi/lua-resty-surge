@@ -141,4 +141,29 @@ describe("gcra", function()
         assert(gcra.shared(d, "k", 200, 1, 0, 60))
         assert(d.v["k:lock"] == nil)
     end)
+
+    it("names the failed dict operation so the caller can count it", function()
+        local d = dict()
+        d.safe_add = function() return nil, "no memory" end
+        local allow, failed = gcra.shared(d, "k", 200, 1, 0, 60)
+        assert(allow == true and failed == "lock")
+
+        d = dict()
+        d.safe_set = function() return nil, "no memory" end
+        allow, failed = gcra.shared(d, "k", 200, 1, 0, 60)
+        assert(allow == true and failed == "write")
+
+        -- Contention is the designed deny, not a dict failure.
+        d = dict()
+        d.v["k:lock"] = true
+        allow, failed = gcra.shared(d, "k", 200, 1, 0, 60)
+        assert(allow == false and failed == nil)
+
+        d = dict()
+        allow, failed = gcra.shared(d, "k", 200, 1, 0, 60)
+        assert(allow == true and failed == nil)
+        -- A denied request writes nothing, so it cannot report a write failure.
+        allow, failed = gcra.shared(d, "k", 200, 1, 0, 60)
+        assert(allow == false and failed == nil)
+    end)
 end)

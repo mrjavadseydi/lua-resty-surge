@@ -37,6 +37,18 @@ local function groups_of(part)
 end
 
 local function parse_ipv6(addr)
+    -- An embedded IPv4 tail ("::ffff:1.2.3.4") is two hex groups. Proxies
+    -- emit this form for a v4 client, and dropping it loses the real hop.
+    local head, tail = addr:match("^(.*:)(%d+%.%d+%.%d+%.%d+)$")
+    if head then
+        local b = parse_ipv4(tail)
+        if not b then
+            return nil, "bad ipv6"
+        end
+        addr = string.format("%s%x:%x", head,
+            byte(b, 1) * 256 + byte(b, 2), byte(b, 3) * 256 + byte(b, 4))
+    end
+
     local first = addr:find("::", 1, true)
     if first and addr:find("::", first + 1, true) then
         return nil, "bad ipv6"
@@ -203,11 +215,18 @@ function _M.parse_ip(token)
             token = v4
         end
     end
+    -- A hop is one address. Accepting "1.2.3.4/0" here would let a client
+    -- name a network, and parse_cidr would mask it to 0.0.0.0.
+    if token:find("/", 1, true) then
+        return nil
+    end
     local rule = _M.parse_cidr(token)
     if not rule then
         return nil
     end
-    return rule.v6 and "v6" or "v4", rule.bin
+    -- Fold a mapped address exactly as identity() folds the binary peer, or
+    -- one client has two identities depending on how the proxy wrote it.
+    return _M.identity(rule.bin)
 end
 
 -- Rightmost address that is not itself a trusted proxy. Entries further
@@ -229,11 +248,14 @@ function _M.client_from_xff(header, trusted, limit)
     local leftmost = nil
     for i = #parts, start_at, -1 do
         local fam, bin = _M.parse_ip(parts[i])
-        if fam then
-            leftmost = { fam, bin }
-            if not _M.peer_trusted(bin, trusted) then
-                return fam, bin
-            end
+        if not fam then
+            -- A hop we cannot parse is not a hop we can call a proxy.
+            -- Skipping it would hand the client the next value it chose.
+            return nil
+        end
+        leftmost = { fam, bin }
+        if not _M.peer_trusted(bin, trusted) then
+            return fam, bin
         end
     end
     if leftmost then

@@ -9,21 +9,24 @@
 -- honor the cookie.
 
 local sha = require "resty.surge.sha256"
-local fp = require "resty.surge.fingerprint"
 
 local _M = {}
 
 _M.NAME = "srg_pow"
 
+-- Family-tagged truncated SHA-256. CRC32 over eight bytes maps a 64-bit
+-- space onto 32 bits, so two /64s can share a hash and one cookie. The tag
+-- keeps an IPv4 prefix from matching an IPv6 one that hashes the same.
 function _M.prefix_hash(bin)
     if type(bin) ~= "string" then
         return nil
     end
-    local n = #bin >= 16 and 8 or 3
+    local v6 = #bin >= 16
+    local n = v6 and 8 or 3
     if #bin < n then
         return nil
     end
-    return string.format("%08x", fp.crc32(bin:sub(1, n)))
+    return (v6 and "6" or "4") .. sha.hex(sha.sha256(bin:sub(1, n))):sub(1, 16)
 end
 
 function _M.token(bin, now, ttl, bits)
@@ -242,7 +245,7 @@ step();
 
 local PAGE = [[<!doctype html><meta charset=utf-8><title>Checking your browser</title>
 <p>Checking your browser.</p>
-<script>var srg=[%q,%d,%q,%q];</script>
+<script>var srg=[%q,%d,%s,%q];</script>
 <script src="]] .. _M.SCRIPT_PATH .. [["></script>
 ]]
 
@@ -258,6 +261,14 @@ function _M.safe_target(uri)
     return uri
 end
 
+-- A JS string literal for the return path. %q leaves angle brackets raw, so
+-- a "</script>" in the request URI would close the inline script. The hex
+-- escapes parse back to the same character, so the redirect is unchanged.
+local function js_str(s)
+    s = s:gsub('"', '\\"'):gsub("<", "\\x3c"):gsub(">", "\\x3e")
+    return '"' .. s .. '"'
+end
+
 function _M.page(token, bits, target, method)
     if type(token) ~= "string" or token:find("[^%w%.]") then
         return nil
@@ -270,7 +281,7 @@ function _M.page(token, bits, target, method)
     if method == "" then
         method = "GET"
     end
-    return string.format(PAGE, token, bits, target, method)
+    return string.format(PAGE, token, bits, js_str(target), method)
 end
 
 return _M
