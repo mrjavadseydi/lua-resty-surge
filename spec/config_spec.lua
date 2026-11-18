@@ -120,4 +120,13 @@ describe("config", function()
         assert(not ok)
         assert(err:find("client_header", 1, true))
     end)
+
+    it("rejects unsafe custom feed names", function()
+        for _, bad in ipairs({ "../escape", "a/b", "bad space", 123, "" }) do
+            local ok = pcall(config.parse, {
+                feeds = { { name = bad, path = "/tmp/list.txt" } },
+            })
+            assert(not ok, "accepted unsafe feed name: " .. tostring(bad))
+        end
+    end)
 end)

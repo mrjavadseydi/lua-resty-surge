@@ -146,6 +146,7 @@ local function pull(state)
     state.install(snap)
     state.box.ver = ver
 end
+_M.pull = pull
 
 local function lead(dict, pid, ttl)
     local cur = dict:get(LEASE)

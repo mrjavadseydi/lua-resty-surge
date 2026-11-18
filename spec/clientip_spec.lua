@@ -95,4 +95,34 @@ describe("client address", function()
         _, bin = ip.client_addr(proxy, { trusted = trusted })
         assert(bin == proxy)
     end)
+
+    it("folds IPv4-mapped IPv6 CIDRs to IPv4 so rules match identity()", function()
+        local host = assert(ip.parse_cidr("::ffff:10.1.2.3"))
+        assert(not host.v6 and host.bits == 32 and host.bin == v4(10, 1, 2, 3))
+        local net = assert(ip.parse_cidr("::ffff:10.1.2.9/120"))
+        assert(not net.v6 and net.bits == 24 and net.bin == v4(10, 1, 2, 0))
+        local mapped_peer = string.char(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 10, 1, 2, 42)
+        local _, peer_bin = ip.identity(mapped_peer)
+        assert(ip.matches(net, peer_bin))
+        local all4 = assert(ip.parse_cidr("::ffff:0.0.0.0/96"))
+        assert(not all4.v6 and all4.bits == 0)
+    end)
+
+    it("rejects malformed IPv6 colons and trailing garbage after brackets", function()
+        local bad_cidrs = {
+            ":1:2:3:4:5:6:7:8",
+            "1:2:3:4:5:6:7:8:",
+            ":2001:db8::1",
+            "2001:db8::1:",
+            "2001:::1",
+        }
+        for _, s in ipairs(bad_cidrs) do
+            assert(ip.parse_cidr(s) == nil, "accepted malformed ipv6: " .. s)
+        end
+        assert(ip.parse_ip("[2001:db8::1]garbage") == nil)
+        assert(ip.parse_ip("[2001:db8::1]:abc") == nil)
+        assert(ip.parse_ip("[2001:db8::1]:70000") == nil)
+        assert(ip.parse_ip("1.2.3.4:70000") == nil)
+        assert(ip.parse_ip("[2001:db8::1]:443") == "v6")
+    end)
 end)

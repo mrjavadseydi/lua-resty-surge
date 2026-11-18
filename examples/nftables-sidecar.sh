@@ -49,17 +49,72 @@ ensure_set() {
             "{ type $typ; flags interval, timeout; }"
 }
 
+valid_entry() {
+    fam=$1
+    bits=$2
+    addr=$3
+    case "$bits" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    case "$fam" in
+        v4)
+            [ "$bits" -ge 8 ] && [ "$bits" -le 32 ] || return 1
+            case "$addr" in
+                ''|*[!0-9.]*|.*|*..*|*.) return 1 ;;
+            esac
+            ;;
+        v6)
+            [ "$bits" -ge 16 ] && [ "$bits" -le 128 ] || return 1
+            case "$addr" in
+                ''|*[!0-9a-fA-F:]*|*:::*) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+sets_ready() {
+    age_s=$1
+    nft list table "$FAMILY" "$TABLE" >/dev/null 2>&1 || return 1
+    need4=0
+    need6=0
+    while read -r family bits addr ttl _incident; do
+        [ -n "${family:-}" ] || continue
+        case "$ttl" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        valid_entry "$family" "$bits" "$addr" || continue
+        if [ "$((ttl - age_s))" -gt 2 ]; then
+            if [ "$family" = "v4" ]; then need4=1; fi
+            if [ "$family" = "v6" ]; then need6=1; fi
+        fi
+    done < "$snap"
+    if [ "$need4" = 1 ]; then
+        nft list set "$FAMILY" "$TABLE" "$SET4" 2>/dev/null | grep -q 'elements =' || return 1
+    fi
+    if [ "$need6" = 1 ]; then
+        nft list set "$FAMILY" "$TABLE" "$SET6" 2>/dev/null | grep -q 'elements =' || return 1
+    fi
+    return 0
+}
+
 apply_file() {
-    [ -f "$FILE" ] || return 0
+    [ -f "$FILE" ] && [ ! -L "$FILE" ] || return 0
     # Copy first: surge may rename a new file in while this runs.
     snap=$(mktemp)
     cp -p "$FILE" "$snap"
-    if [ -f "$LAST" ] && cmp -s "$snap" "$LAST" \
-        && nft list table "$FAMILY" "$TABLE" >/dev/null 2>&1; then
+    mtime=$(stat -c %Y "$snap" 2>/dev/null || stat -f %m "$snap")
+    age=$(( $(date +%s) - mtime ))
+    if [ "$age" -lt 0 ]; then
+        age=0
+    fi
+    if [ -f "$LAST" ] && [ ! -L "$LAST" ] && cmp -s "$snap" "$LAST" \
+        && sets_ready "$age"; then
         rm -f "$snap"
+        snap=
         return 0
     fi
-    age=$(( $(date +%s) - $(stat -c %Y "$snap") ))
 
     nft list table "$FAMILY" "$TABLE" >/dev/null 2>&1 || nft add table "$FAMILY" "$TABLE"
     ensure_set "$SET4" ipv4_addr
@@ -79,6 +134,7 @@ apply_file() {
             case "$ttl" in
                 ''|*[!0-9]*) continue ;;
             esac
+            valid_entry "$family" "$bits" "$addr" || continue
             ttl=$((ttl - age))
             if [ "$ttl" -le 0 ]; then
                 continue
@@ -97,8 +153,10 @@ apply_file() {
     batch=
     if [ "$rc" -ne 0 ]; then
         rm -f "$snap"
+        snap=
         return "$rc"
     fi
+    rm -f "$LAST"
     mv "$snap" "$LAST"
     snap=
 }

@@ -26,6 +26,9 @@ local function groups_of(part)
     if part == "" then
         return {}
     end
+    if sub(part, 1, 1) == ":" or sub(part, -1) == ":" then
+        return nil
+    end
     local g = {}
     for h in part:gmatch("[^:]+") do
         if not h:match("^[0-9a-fA-F]+$") or #h > 4 then
@@ -144,6 +147,11 @@ function _M.parse_cidr(spec)
         end
         bin = head .. string.rep("\0", #bin - full)
     end
+    -- Fold IPv4-mapped IPv6 networks (::ffff:0:0/96) to IPv4 so rules in
+    -- allow, trusted_proxies, feeds, and manual blocks match identity().
+    if #bin == 16 and bits >= 96 and _M.identity(bin) == "v4" then
+        return { bin = sub(bin, 13, 16), bits = bits - 96, v6 = false }
+    end
     return { bin = bin, bits = bits, v6 = #bin == 16 }
 end
 
@@ -205,13 +213,24 @@ function _M.parse_ip(token)
         return nil
     end
     if token:sub(1, 1) == "[" then
-        token = token:match("^%[([^%]]+)%]")
-        if not token then
+        local host, rest = token:match("^%[([^%]]+)%](.*)$")
+        if not host then
             return nil
         end
+        if rest ~= "" then
+            local port = tonumber(rest:match("^:(%d+)$"))
+            if not port or port > 65535 then
+                return nil
+            end
+        end
+        token = host
     else
-        local v4 = token:match("^(%d+%.%d+%.%d+%.%d+):%d+$")
+        local v4, port_s = token:match("^(%d+%.%d+%.%d+%.%d+):(%d+)$")
         if v4 then
+            local port = tonumber(port_s)
+            if not port or port > 65535 then
+                return nil
+            end
             token = v4
         end
     end

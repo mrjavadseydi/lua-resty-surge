@@ -136,6 +136,26 @@ describe("feed parsing and validation", function()
             error(err, 0)
         end
     end)
+
+    it("unlinks a pre-existing .tmp symlink instead of overwriting its target", function()
+        local ffi = require "ffi"
+        pcall(ffi.cdef, "int symlink(const char *target, const char *linkpath);")
+        feeds.ensure_dir(dir)
+        local target = dir .. "/protected-target"
+        local f = assert(io.open(target, "wb"))
+        f:write("keep-me")
+        f:close()
+        local tmp = feeds.list_path(dir, "symtest") .. ".tmp"
+        os.remove(tmp)
+        assert(ffi.C.symlink(target, tmp) == 0)
+        assert(feeds.write_list(dir, "symtest", { "10.0.0.0/24" }))
+        local tf = assert(io.open(target, "rb"))
+        local kept = tf:read("*a")
+        tf:close()
+        os.remove(target)
+        os.remove(feeds.list_path(dir, "symtest"))
+        assert(kept == "keep-me", "symlink target was overwritten: " .. tostring(kept))
+    end)
 end)
 
 describe("reputation trie", function()

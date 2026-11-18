@@ -184,7 +184,7 @@ function _M.run(ctx, merged, now, previous)
     local p = ctx.params
     local totals = merged._totals or {}
     local seeded_before = ctx.baseline.seeded
-    local requests = (totals.i4 or 0) + (totals.i6 or 0)
+    local requests = (totals.i4 or 0) + math.max(totals.s6 or 0, totals.i6 or 0)
     if requests <= 0 then
         requests = (totals.s4 or 0) + (totals.s6 or 0)
     end
@@ -608,7 +608,7 @@ function _M.run(ctx, merged, now, previous)
     -- TTL can expire them back to observe, and keep publishing until then.
     local idle_after = p.half_life or 600
     for id, st in pairs(ctx.states) do
-        if not touched[id] then
+        if not touched[id] and not manual_ids[id] then
             if from_prev[id] then
                 escalation.step(st, false, 0, p, now, nil)
                 hold(id, st)

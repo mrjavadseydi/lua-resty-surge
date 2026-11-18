@@ -169,6 +169,8 @@ end
 
 local function write_atomic(path, body)
     local tmp = path .. ".tmp"
+    -- Unlink first so a pre-planted symlink at .tmp is never followed.
+    os.remove(tmp)
     local f, err = io.open(tmp, "wb")
     if not f then
         return nil, err

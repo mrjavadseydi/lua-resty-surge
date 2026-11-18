@@ -330,4 +330,80 @@ describe("protect request path", function()
             assert(code == 403, "manual block did not apply: " .. tostring(code))
         end)
     end)
+
+    it("decodes URL-encoded CIDRs in status(), rejects %00 and ::ffff:0:0/96, and drops dead i6 dim", function()
+        with_surge({
+            feeds = {},
+            advanced = { pow_bits = 4, sample = 1 },
+        }, function(surge, request, dict, tick)
+            -- IPv6 request updates s6 without creating an unused w0:i6 shm key.
+            local v6_client = "\32\1\13\184\0\0\0\1\0\0\0\0\0\0\0\5"
+            assert(request({
+                binary_remote_addr = v6_client,
+                uri = "/",
+                request_uri = "/",
+                host = "victim.io",
+            }) == 200)
+            tick(0.25)
+            assert(dict:get("w0:s6") ~= nil, "missing s6 flush")
+            assert(dict:get("w0:i6") == nil, "dead i6 slot still flushed")
+
+            local function post_status(vars)
+                local out = ""
+                ngx.status = 200
+                ngx.header = {}
+                ngx.var = vars
+                ngx.req.get_method = function() return "POST" end
+                ngx.print = function(s) out = out .. tostring(s or "") end
+                surge.status()
+                ngx.req.get_method = function() return "GET" end
+                return ngx.status, out
+            end
+
+            -- URL-encoded IPv4 CIDR (%2F) and IPv6 CIDR (%3A, %2F) with default port on Host.
+            local st = post_status({
+                scheme = "https",
+                http_host = "admin.test:443",
+                http_origin = "https://admin.test",
+                http_sec_fetch_site = "same-origin",
+                arg_block = "198.51.100.0%2F24",
+                arg_ttl = "120",
+            })
+            assert(st == 200, "rejected URL-encoded IPv4 CIDR: " .. tostring(st))
+
+            st = post_status({
+                arg_block = "2001%3Adb8%3A%3A%2F32",
+                arg_ttl = "120",
+            })
+            assert(st == 200, "rejected URL-encoded IPv6 CIDR: " .. tostring(st))
+            tick(0.25)
+
+            st = post_status({ arg_unblock = "198.51.100.0%2F24" })
+            assert(st == 200, "rejected URL-encoded unblock CIDR: " .. tostring(st))
+
+            -- A peer worker's newly published block in shm is pulled before unblock checks box.list.
+            local decisions = require "resty.surge.decisions"
+            assert(dict:set("dec", decisions.encode({
+                mode = "normal",
+                list = { {
+                    family = "v4", bits = 32, key = "\198\51\100\77",
+                    action = "block", reason = "manual", manual = true,
+                    until_ts = 5000, ttl = 60, incident = "srg-peer-new",
+                } },
+            })))
+            dict:incr("v:dec", 1, 0)
+            assert(post_status({ arg_unblock = "198.51.100.77" }) == 200,
+                "unblock 404'd on peer worker before tick")
+
+            -- Reject %00 NUL injection, ::ffff:0.0.0.0/96 (/0 v4), and http->https downgrade.
+            assert(post_status({ arg_block = "198.51.100.1%00evil" }) == 400)
+            assert(post_status({ arg_block = "::ffff:0.0.0.0/96" }) == 400)
+            assert(post_status({
+                scheme = "https",
+                http_host = "admin.test",
+                http_origin = "http://admin.test",
+                arg_block = "198.51.100.1",
+            }) == 403)
+        end)
+    end)
 end)

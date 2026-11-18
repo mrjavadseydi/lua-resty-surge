@@ -186,7 +186,6 @@ local function make_state(dict, id)
     local w = p.sketch_width
     local prefix = "w" .. id .. ":"
     local sk_ip4 = sketch.new(w, 4)
-    local sk_ip6 = sketch.new(w, 4)
     local sk_sub4 = sketch.new(w, 4)
     local sk_sub6 = sketch.new(w, 4)
     local sk_uri = sketch.new(w, 4)
@@ -204,7 +203,6 @@ local function make_state(dict, id)
         merged = {},
         dims = {
             dim(prefix .. "i4", "i4", sk_ip4, topk.new(k)),
-            dim(prefix .. "i6", "i6", sk_ip6, topk.new(k)),
             dim(prefix .. "s4", "s4", sk_sub4, topk.new(k)),
             dim(prefix .. "s6", "s6", sk_sub6, topk.new(k)),
             dim(prefix .. "u", "u", sk_uri, topk.new(k)),
@@ -213,11 +211,11 @@ local function make_state(dict, id)
         },
     }
     -- Named handles for the request path. The dims array is what the timer walks.
-    state.ip4, state.ip6 = state.dims[1], state.dims[2]
-    state.sub4, state.sub6 = state.dims[3], state.dims[4]
-    state.uri = state.dims[5]
-    state.fp = state.dims[6]
-    state.host = state.dims[7]
+    state.ip4 = state.dims[1]
+    state.sub4, state.sub6 = state.dims[2], state.dims[3]
+    state.uri = state.dims[4]
+    state.fp = state.dims[5]
+    state.host = state.dims[6]
     state.analyze = on_merged
 end
 
@@ -922,7 +920,7 @@ local function observe(family, bin, fp_key, blocked_only, skip_ip)
     if skip_ip then
         -- A trusted proxy with no untrusted XFF hop still counts toward
         -- global rps, without putting the proxy's own IP in top-K.
-        local sk = (family == "v4" and state.ip4 or state.ip6).sketch
+        local sk = (family == "v4" and state.ip4 or state.sub6).sketch
         sk.total = sk.total + 1
     elseif family == "v4" then
         tally_key(state.ip4, bin)
@@ -930,8 +928,9 @@ local function observe(family, bin, fp_key, blocked_only, skip_ip)
             tally_key(state.sub4, bin, 3)
         end
     else
-        tally_key(state.ip6, bin)
-        if not blocked_only then
+        if blocked_only then
+            state.sub6.sketch.total = state.sub6.sketch.total + 1
+        else
             tally_key(state.sub6, bin, 8)
         end
     end
@@ -1567,17 +1566,14 @@ function _M.start(opts)
     end
     trusted4 = rule_trie(t4)
     trusted6 = rule_trie(t6)
-    if #cfg.feeds > 0 then
-        feeds.ensure_dir(cfg.feed_dir)
-        apply_feeds()
-    end
-
     local id = ngx.worker.id()
     if id == nil then
         -- Privileged agent. Downloads run here because workers may be
-        -- unprivileged and must not all hit the feed URLs.
+        -- unprivileged and must not all hit the feed URLs. Only this
+        -- process writes to feed_dir, so workers never create or own it.
         local ptype = require("ngx.process").type()
         if ptype == "privileged agent" and config.needs_agent(cfg.feeds) then
+            feeds.ensure_dir(cfg.feed_dir)
             local ok, err = ngx.timer.at(0, on_feed_timer)
             if not ok then
                 error("surge: feed timer failed: " .. (err or ""))
@@ -1589,6 +1585,10 @@ function _M.start(opts)
         end
         started = true
         return
+    end
+
+    if #cfg.feeds > 0 then
+        apply_feeds()
     end
 
     make_state(dict, id)
@@ -1751,6 +1751,16 @@ function _M.early()
     return ngx.exit(ngx.ERROR)
 end
 
+local function norm_authority(scheme, auth)
+    auth = auth:lower()
+    if scheme == "http" then
+        return (auth:gsub(":80$", ""))
+    elseif scheme == "https" then
+        return (auth:gsub(":443$", ""))
+    end
+    return auth
+end
+
 -- Any page the operator visits can make their browser POST here, and this
 -- location is usually guarded by network only. A browser names the
 -- request's origin on a POST, so refuse one from another site. curl and
@@ -1764,8 +1774,36 @@ local function same_origin()
     if not origin then
         return true
     end
-    local host = origin:match("^%a[%w+.-]*://([^/]+)$")
-    return host ~= nil and host:lower() == (ngx.var.http_host or ""):lower()
+    local oscheme, host = origin:match("^(%a[%w+.-]*)://([^/]+)$")
+    if not host then
+        return false
+    end
+    oscheme = oscheme:lower()
+    local rscheme = (ngx.var.scheme or "http"):lower()
+    if rscheme == "https" and oscheme == "http" then
+        return false
+    end
+    return norm_authority(oscheme, host)
+        == norm_authority(rscheme, ngx.var.http_host or "")
+end
+
+local function decode_arg(v)
+    if type(v) ~= "string" or v == "" then
+        return nil
+    end
+    if v:find("%", 1, true) then
+        if ngx.unescape_uri then
+            v = ngx.unescape_uri(v)
+        else
+            v = v:gsub("%%(%x%x)", function(h)
+                return string.char(tonumber(h, 16))
+            end)
+        end
+    end
+    if v == "" or v:find("%z") then
+        return nil, "invalid parameter"
+    end
+    return v
 end
 
 -- A block wider than this takes a whole region of the internet off the
@@ -1788,6 +1826,9 @@ function _M.status()
             or "surge not started" }))
         return
     end
+    if state then
+        sync.pull(state)
+    end
 
     if ngx.req.get_method() == "POST" and state then
         if not same_origin() then
@@ -1795,8 +1836,15 @@ function _M.status()
             ngx.print('{"ok":false,"error":"cross-site request"}')
             return
         end
-        local unblock = ngx.var.arg_unblock
-        local blockip = ngx.var.arg_block
+        local raw_unblock = ngx.var.arg_unblock
+        local raw_block = ngx.var.arg_block
+        local unblock, uerr = decode_arg(raw_unblock)
+        local blockip, berr = decode_arg(raw_block)
+        if uerr or berr then
+            ngx.status = 400
+            ngx.print(cjson.encode({ ok = false, error = uerr or berr }))
+            return
+        end
         local ttl = tonumber(ngx.var.arg_ttl)
         if not ttl or ttl <= 0 then
             ttl = cfg.params.ttl_base

@@ -142,6 +142,7 @@ function _M.write(path, list, now, min_confidence, trusted)
         body = body .. "\n"
     end
     local tmp = path .. ".tmp"
+    os.remove(tmp)
     local f, err = io.open(tmp, "wb")
     if not f then
         return nil, err

@@ -106,6 +106,9 @@ local function one_feed(entry)
         return nil, "surge: feed entries must be names or tables"
     end
     local name = entry.name or "custom"
+    if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
+        return nil, "surge: feed name must contain only letters, digits, '_' or '-'"
+    end
     if entry.url and entry.url ~= "" then
         return {
             kind = "remote", name = name, url = entry.url,

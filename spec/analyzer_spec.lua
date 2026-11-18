@@ -970,4 +970,33 @@ describe("analyzer", function()
         assert(#snap.list == 1 and snap.list[1].incident == "srg-m24",
             "manual /24 did not suppress duplicate auto /24 decision")
     end)
+
+    it("caps a hot IPv6 /64 during warmup and preserves shorter manual overrides when idle", function()
+        local p = params()
+        p.warmup = 500
+        p.hard_ip_rps = 1000
+        local ctx = analyzer.new(p)
+        local v6_sub = "\32\1\13\184\0\0\0\9"
+        local snap = analyzer.run(ctx, {
+            s6 = { [v6_sub] = { key = v6_sub, count = 400, error = 0 } },
+            _totals = { s6 = 400 },
+        }, 10, nil)
+        local rec = find(snap.list, v6_sub, "limit")
+        assert(rec and rec.reason == "hard_ip", "IPv6 /64 missed warmup hard_ip cap")
+
+        -- Shorter manual block over an older longer-TTL auto block must survive idle ticks.
+        local ctx2 = analyzer.new(params())
+        local auto_long = {
+            family = "v4", bits = 32, key = attacker, action = "block",
+            reason = "heavy_hitter", ttl = 1200, until_ts = 2200, incident = "srg-auto",
+        }
+        local manual_short = {
+            family = "v4", bits = 32, key = attacker, action = "block",
+            reason = "manual", manual = true, ttl = 60, until_ts = 1060, incident = "srg-man",
+        }
+        local idle = analyzer.run(ctx2, absent(), 1000, { auto_long, manual_short })
+        local kept = find(idle.list, attacker, "block")
+        assert(kept and kept.manual and kept.incident == "srg-man",
+            "idle hold overwrote shorter manual block with older auto state")
+    end)
 end)
