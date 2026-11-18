@@ -51,6 +51,7 @@ local files = {
     "spec/fingerprint_spec.lua",
     "spec/ja4_spec.lua",
     "spec/metrics_spec.lua",
+    "spec/protect_spec.lua",
 }
 
 for i = 1, #files do

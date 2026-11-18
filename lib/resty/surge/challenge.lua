@@ -219,7 +219,7 @@ function zeros(hex){
 }
 var i=0;
 function step(){
-  var n=600;
+  var n=4096;
   while(n--){
     var nonce=String(i++);
     if(zeros(sha256(ch+nonce))>=bits){
@@ -232,7 +232,10 @@ function step(){
       if(window.fetch){
         fetch(proof,{credentials:"same-origin",redirect:"manual"}).then(done,done);
       }else{
-        location.replace(proof);
+        var x=new XMLHttpRequest();
+        x.open("GET",proof);
+        x.onload=x.onerror=done;
+        x.send();
       }
       return;
     }
@@ -246,8 +249,27 @@ step();
 local PAGE = [[<!doctype html><meta charset=utf-8><title>Checking your browser</title>
 <p>Checking your browser.</p>
 <script>var srg=[%q,%d,%s,%q];</script>
-<script src="]] .. _M.SCRIPT_PATH .. [["></script>
+<script src="]] .. _M.SCRIPT_PATH .. [[" onerror="setTimeout(function(){location.replace(srg[2])},1000)"></script>
 ]]
+
+local function strip_pow_args(uri)
+    local path, qs = uri:match("^([^?]*)%?(.*)$")
+    if not path then
+        return uri
+    end
+    local kept = {}
+    for part in qs:gmatch("[^&]+") do
+        if part:sub(1, 8) ~= "srg_pow=" and part:sub(1, 7) ~= "srg_ch="
+            and part ~= "srg_pow" and part ~= "srg_ch"
+        then
+            kept[#kept + 1] = part
+        end
+    end
+    if #kept == 0 then
+        return path
+    end
+    return path .. "?" .. table.concat(kept, "&")
+end
 
 -- request_uri keeps the raw path and query. A value that is not a
 -- same-origin path is replaced so the page cannot be an open redirect.
@@ -255,8 +277,11 @@ function _M.safe_target(uri)
     if type(uri) ~= "string" or uri:sub(1, 1) ~= "/" or uri:sub(1, 2) == "//" then
         return "/"
     end
-    if uri:find("[\r\n\\]") or uri:find("://", 1, true) then
+    if uri:find("[\r\n\\#]") or uri:find("://", 1, true) then
         return "/"
+    end
+    if uri:find("srg_pow", 1, true) or uri:find("srg_ch", 1, true) then
+        uri = strip_pow_args(uri)
     end
     return uri
 end

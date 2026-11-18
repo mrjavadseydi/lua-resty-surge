@@ -43,6 +43,7 @@ local cfg
 local state
 local box
 local allow4, allow6, allow_paths
+local trusted4, trusted6
 local sample_n = 0
 local seen_n = 0
 local sig = ""
@@ -123,11 +124,13 @@ local function empty_box()
         hosts = {},
         host_n = 0,
         chal_n = 0,
+        chal_until = 0,
     }
 end
 
 local function install(snap)
     local fp, fp_n, hosts, host_n, chal_n = {}, 0, {}, 0, 0
+    local skippable_n = 0
     for i = 1, #snap.list do
         local r = snap.list[i]
         respond.build(r, cfg.expose)
@@ -140,6 +143,11 @@ local function install(snap)
         end
         if r.action == "challenge" then
             chal_n = chal_n + 1
+        end
+        if not r.manual and r.reason == "heavy_hitter"
+            and (r.family == "fp" or (r.bits or 0) < (r.family == "v6" and 64 or 32))
+        then
+            skippable_n = skippable_n + 1
         end
     end
     local t4, t6 = decisions.build(snap.list)
@@ -156,6 +164,9 @@ local function install(snap)
     box.fp, box.fp_n = fp, fp_n
     box.hosts, box.host_n = hosts, host_n
     box.chal_n = chal_n
+    if chal_n > 0 or skippable_n > 0 then
+        box.chal_until = (ngx and ngx.now() or 0) + 60
+    end
 end
 
 local function dim(slot, suffix, sk, tk)
@@ -476,7 +487,8 @@ local function publish(snap, snap_sig)
     sig = snap_sig or signature(snap)
     -- Dry run must not install kernel blocks. The HTTP request is still allowed.
     if cfg.export_path and not cfg.dry_run then
-        local wrote, werr = export.write(cfg.export_path, snap.list, ngx.now(), 0.9)
+        local wrote, werr = export.write(
+            cfg.export_path, snap.list, ngx.now(), 0.9, cfg.trusted)
         if not wrote then
             ngx.log(ngx.ERR, "surge: export failed: ", werr or "")
         end
@@ -650,8 +662,12 @@ local function apply_ops(now)
                 blocked = {}
                 for i = 1, #list do
                     local r = list[i]
-                    if r.action == "block" and r.key then
-                        blocked[r.key .. "/" .. (r.bits or 0)] = true
+                    if (r.action == "block" or r.close) and not r.uri
+                        and (r.manual or r.close) and r.key
+                    then
+                        local k = (r.family == "v6" and r.bits == 64)
+                            and r.key:sub(1, 8) or r.key
+                        blocked[k .. "/" .. (r.bits or 0)] = true
                     end
                 end
             end
@@ -835,6 +851,10 @@ local function allowed_ip(family, bin)
     return ipdb.hit(family == "v6" and allow6 or allow4, bin) ~= nil
 end
 
+local function trusted_ip(family, bin)
+    return ipdb.hit(family == "v6" and trusted6 or trusted4, bin) ~= nil
+end
+
 local function allowed_path()
     local n = #allow_paths
     if n == 0 then
@@ -861,6 +881,10 @@ local function accept_dec(dec)
     return uri ~= nil and has_prefix(uri, p)
 end
 
+local function accept_manual_dec(dec)
+    return dec.manual == true and accept_dec(dec)
+end
+
 -- One hash per key. The estimate after the add is the top-K gate: a new
 -- key enters only at admit_share of this window.
 local function tally_key(d, key, nbytes)
@@ -884,7 +908,7 @@ local function host_key()
     return host
 end
 
-local function observe(family, bin, fp_key)
+local function observe(family, bin, fp_key, blocked_only, skip_ip)
     -- Every request that reaches the sketches, whatever its outcome. A
     -- site-challenged flood is counted here, not in stats_allowed.
     seen_n = seen_n + 1
@@ -895,12 +919,26 @@ local function observe(family, bin, fp_key)
     end
     sample_n = 0
 
-    if family == "v4" then
+    if skip_ip then
+        -- A trusted proxy with no untrusted XFF hop still counts toward
+        -- global rps, without putting the proxy's own IP in top-K.
+        local sk = (family == "v4" and state.ip4 or state.ip6).sketch
+        sk.total = sk.total + 1
+    elseif family == "v4" then
         tally_key(state.ip4, bin)
-        tally_key(state.sub4, bin, 3)
+        if not blocked_only then
+            tally_key(state.sub4, bin, 3)
+        end
     else
         tally_key(state.ip6, bin)
-        tally_key(state.sub6, bin, 8)
+        if not blocked_only then
+            tally_key(state.sub6, bin, 8)
+        end
+    end
+    -- A request already rejected by a terminal block keeps the rate honest,
+    -- without letting its headers trigger host or fingerprint decisions.
+    if blocked_only then
+        return
     end
 
     local uri = ngx.var.uri
@@ -1040,9 +1078,6 @@ local function verified(bin)
 end
 
 local function wants_cookie(dec)
-    if box.mode == "attack" then
-        return true
-    end
     return dec and skippable(dec)
         and (dec.action == "block" or dec.action == "challenge"
             or dec.action == "limit" or dec.close)
@@ -1098,8 +1133,8 @@ local function return_target()
     return challenge.safe_target(uri)
 end
 
--- Returns a decision, "page", "redirect", or nil. No ngx.exit in here.
-local function apply_dec(dec, bin, pass)
+-- Returns a decision, "page", "solved", or nil. No ngx.exit in here.
+local function apply_dec(dec, bin, pass, proxy_self)
     if not dec then
         return nil
     end
@@ -1116,8 +1151,17 @@ local function apply_dec(dec, bin, pass)
         end
         return nil
     end
-    if pass and skippable(dec) then
-        return nil
+    if skippable(dec) then
+        if pass or script_req then
+            return nil
+        end
+        -- Accept a solved proof even after a /24 or fp decision advanced to
+        -- block while the browser was still hashing.
+        local baked = try_pow(bin)
+        if baked then
+            note_solved(bin)
+            return "solved", baked
+        end
     end
     if dec.action == "block" or dec.close then
         return dec
@@ -1134,12 +1178,6 @@ local function apply_dec(dec, bin, pass)
             end
             return dec, 403
         end
-        local baked = try_pow(bin)
-        if baked then
-            note_solved(bin)
-            -- 204 keeps the document in place so a POST can be resubmitted.
-            return "solved", baked
-        end
         local bits = cfg.params.pow_bits or 16
         local ttl = cfg.params.pow_ttl or 1200
         local token = challenge.token(bin, ngx.now(), ttl, bits)
@@ -1148,7 +1186,9 @@ local function apply_dec(dec, bin, pass)
         if not html then
             return nil
         end
-        note_page(bin)
+        if not proxy_self then
+            note_page(bin)
+        end
         return "page", html
     end
     if dec.action == "limit" then
@@ -1195,37 +1235,56 @@ local function protect_inner()
             family, bin = fam2, bin2
         end
     end
+    local proxy_self = cfg.trusted[1] ~= nil and not rewritten
+        and trusted_ip(family, bin)
+    if proxy_self then
+        log.limited("trusted_xff", ngx.WARN,
+            "surge: trusted proxy peer had no untrusted client in " .. cfg.client_header)
+    end
+
+    local chal_live = box.chal_n > 0
+        or ((box.chal_until or 0) > 0 and ngx.now() < box.chal_until)
     local good = family == "v6" and box.good6 or box.good4
     if allowed_ip(family, bin) or allowed_path() or ipdb.hit(good, bin) then
+        if chal_live and ngx.var.uri == challenge.SCRIPT_PATH then
+            return "script"
+        end
         return nil
     end
-    -- The uri is read only while some challenge is live. The script still
-    -- goes through blocks and limits, and is counted like any request.
-    script_req = box.chal_n > 0 and ngx.var.uri == challenge.SCRIPT_PATH
+    -- The uri is read only while a challenge is live or recently served.
+    script_req = chal_live and ngx.var.uri == challenge.SCRIPT_PATH
 
     local trie = family == "v6" and box.trie6 or box.trie4
-    local dec = decisions.lookup(trie, bin, accept_dec)
+    local dec = decisions.lookup(trie, bin,
+        proxy_self and accept_manual_dec or accept_dec)
 
-    local rep = family == "v6" and box.rep6 or box.rep4
-    local listed = ipdb.hit(rep, bin)
-    if listed and not cfg.dry_run then
-        return listed
+    if not proxy_self then
+        local rep = family == "v6" and box.rep6 or box.rep4
+        local listed = ipdb.hit(rep, bin)
+        if listed and not cfg.dry_run then
+            return listed
+        end
+        if listed then
+            log.limited("dry:" .. listed.incident, ngx.NOTICE,
+                "surge: dry-run would block " .. listed.incident
+                .. " " .. (listed.reason or ""))
+        end
     end
-    if listed then
-        log.limited("dry:" .. listed.incident, ngx.NOTICE,
-            "surge: dry-run would block " .. listed.incident
-            .. " " .. (listed.reason or ""))
-    end
+
+    local hard_block = not cfg.dry_run and dec and not skippable(dec)
+        and (dec.action == "block" or dec.close)
 
     -- A live fingerprint decision needs the key on every request. Otherwise
     -- only the sampled requests are counted, so only those are built. Normal
     -- mode samples them too: a spike that goes straight to attack would
     -- otherwise meet its own browsers' fingerprints for the first time.
     local want_fp = false
-    if cfg.test_hooks and ngx.var.arg_surge_fp == "1" then
-        want_fp = true
-    elseif (box.fp_n or 0) > 0 or due_sample() then
-        want_fp = true
+    if not hard_block then
+        if cfg.test_hooks and ngx.var.arg_surge_fp == "1" then
+            want_fp = true
+        elseif (box.fp_n or 0) > 0 or due_sample() then
+            want_fp = true
+        end
     end
     local fp_key
     if want_fp then
@@ -1255,12 +1314,12 @@ local function protect_inner()
     end
     -- A heavy-hitter block is enforced here, not in early(), so this cookie
     -- can still let a solved browser through.
-    local out, extra = apply_dec(dec, bin, pass)
+    local out, extra = apply_dec(dec, bin, pass, proxy_self)
     if not out then
-        out, extra = apply_dec(fpdec, bin, pass)
+        out, extra = apply_dec(fpdec, bin, pass, proxy_self)
     end
     if not out then
-        out, extra = apply_dec(hostdec, bin, pass)
+        out, extra = apply_dec(hostdec, bin, pass, proxy_self)
     end
     if out then
         -- A denied request is counted like any other. A capped or
@@ -1268,9 +1327,18 @@ local function protect_inner()
         -- it stopped: its challenge could never become a block, and the
         -- rate would read normal in the middle of the flood.
         if out ~= "solved" then
-            observe(family, bin, fp_key)
+            local is_block = type(out) == "table"
+                and (out.action == "block" or out.close)
+            observe(family, bin, fp_key, is_block, proxy_self)
         end
         return out, extra
+    end
+    if chal_live and not cfg.dry_run then
+        local baked = try_pow(bin)
+        if baked then
+            note_solved(bin)
+            return "solved", baked
+        end
     end
 
     if cfg.test_hooks and ngx.var.arg_surge_fp == "1" and fp_key then
@@ -1280,7 +1348,7 @@ local function protect_inner()
         end
     end
 
-    observe(family, bin, fp_key)
+    observe(family, bin, fp_key, false, proxy_self)
     if script_req then
         return "script"
     end
@@ -1489,6 +1557,16 @@ function _M.start(opts)
     allow4 = rule_trie(cfg.allow4)
     allow6 = rule_trie(cfg.allow6)
     allow_paths = cfg.paths
+    local t4, t6 = {}, {}
+    for i = 1, #cfg.trusted do
+        if cfg.trusted[i].v6 then
+            t6[#t6 + 1] = cfg.trusted[i]
+        else
+            t4[#t4 + 1] = cfg.trusted[i]
+        end
+    end
+    trusted4 = rule_trie(t4)
+    trusted6 = rule_trie(t6)
     if #cfg.feeds > 0 then
         feeds.ensure_dir(cfg.feed_dir)
         apply_feeds()

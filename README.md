@@ -29,6 +29,7 @@ Start with `dry_run = true`. Every path runs except the final deny, and the log 
 location = /_surge {
     allow 127.0.0.1;
     deny all;
+    access_by_lua_block { return }
     content_by_lua_block { require("resty.surge").status() }
 }
 ```

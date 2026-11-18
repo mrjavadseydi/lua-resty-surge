@@ -114,6 +114,27 @@ describe("kernel export", function()
         assert(lines[1]:find(" 400 ", 1, true))
     end)
 
+    it("never exports a block overlapping trusted_proxies", function()
+        local clientip = require "resty.surge.clientip"
+        local trusted = { clientip.parse_cidr("173.245.48.0/20") }
+        local lines = export.lines({
+            {
+                family = "v4", bits = 32, key = string.char(173, 245, 48, 5),
+                action = "block", manual = true, ttl = 600, incident = "proxy-ip",
+            },
+            {
+                family = "v4", bits = 16, key = string.char(173, 245, 0, 0),
+                action = "block", manual = true, ttl = 600, incident = "wider-than-proxy",
+            },
+            {
+                family = "v4", bits = 32, key = string.char(203, 0, 113, 9),
+                action = "block", manual = true, ttl = 600, incident = "attacker",
+            },
+        }, nil, 0.9, trusted)
+        assert(#lines == 1)
+        assert(lines[1]:find("203.0.113.9", 1, true))
+    end)
+
     it("does not treat one reason name as a prefix of another", function()
         local blob = "reputation:firehol_level1\nmanual_x\n"
         assert(metrics.has_line(blob, "reputation:firehol_level1"))

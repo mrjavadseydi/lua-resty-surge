@@ -294,6 +294,16 @@ describe("ewma baseline", function()
         end
         assert(mode == "attack", mode)
         assert(b.mean < 1100, "flood became the baseline: " .. b.mean)
+
+        -- Zero-variance quantized steady counts before the flood must hold too.
+        local b0 = baseline.new(p)
+        local mode0
+        for i = 0, n + 4 do
+            local r = (i < 20) and 1000 or 4000
+            mode0 = baseline.update(b0, r, 1000 + i * p.tick, false)
+        end
+        assert(mode0 == "attack", mode0)
+        assert(b0.mean < 1100, "zero-variance warmup learned the flood: " .. b0.mean)
     end)
 
     it("keeps a seed just past one half-life against a flood", function()

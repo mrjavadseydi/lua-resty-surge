@@ -68,6 +68,7 @@ function _M.new(params, incident_prefix)
         ent_acc = ent_acc(),
         shares = {},
         share_at = {},
+        attack_fp = {},
         states = {},
         seq = 0,
         incident_prefix = incident_prefix or "",
@@ -111,10 +112,21 @@ local function dim_of(rec)
     return "i4"
 end
 
+local function state_id(rec)
+    local d = dim_of(rec)
+    local k = rec.key or ""
+    if d == "s4" and #k > 3 then
+        k = k:sub(1, 3)
+    elseif d == "s6" and #k > 8 then
+        k = k:sub(1, 8)
+    end
+    return d .. "\0" .. k
+end
+
 -- An operator removed this decision. Its key's escalation starts over.
 function _M.forget(ctx, rec)
     if ctx and rec and rec.key then
-        ctx.states[dim_of(rec) .. "\0" .. rec.key] = nil
+        ctx.states[state_id(rec)] = nil
     end
 end
 
@@ -171,7 +183,11 @@ end
 function _M.run(ctx, merged, now, previous)
     local p = ctx.params
     local totals = merged._totals or {}
+    local seeded_before = ctx.baseline.seeded
     local requests = (totals.i4 or 0) + (totals.i6 or 0)
+    if requests <= 0 then
+        requests = (totals.s4 or 0) + (totals.s6 or 0)
+    end
     local rps = 0
     if p.tick > 0 then
         rps = requests / p.tick
@@ -209,8 +225,9 @@ function _M.run(ctx, merged, now, previous)
             for k, c in pairs(acc.map) do
                 counts[k] = { count = c }
             end
-            local h = entropy.normalized(histogram(counts, acc.total))
-            entropy_info[dim] = { ticks = acc.ticks }
+            local pool_total, pool_ticks = acc.total, acc.ticks
+            local h = entropy.normalized(histogram(counts, pool_total))
+            entropy_info[dim] = { ticks = pool_ticks }
             acc.map, acc.total, acc.samples, acc.ticks = {}, 0, 0, 0
             local base = ctx.entropy[dim]:mean()
             local delta = 0
@@ -220,7 +237,15 @@ function _M.run(ctx, merged, now, previous)
                 -- A rise in fingerprint entropy is more kinds of clients.
                 -- Only a drop (one toolkit) is an attack signal.
                 local rise = dim ~= "f" and delta >= p.entropy_rise
-                if drop or rise then
+                -- Trickle v6 traffic on a busy v4 node (or vice versa) must
+                -- clear min_rps in its own family before flipping the node.
+                local dim_ok = true
+                if (dim == "s4" or dim == "s6") and p.min_rps > 0
+                    and p.tick > 0 and pool_ticks > 0
+                then
+                    dim_ok = (pool_total / (pool_ticks * p.tick)) >= p.min_rps
+                end
+                if dim_ok and (drop or rise) then
                     entropy_bad = true
                 end
             end
@@ -233,8 +258,12 @@ function _M.run(ctx, merged, now, previous)
     -- Warmup has no frozen mode, so a tick over the elevated line teaches no
     -- shares. A flood's first partial tick, under the attack line the rate
     -- hold uses, would otherwise seed its key a floor it never reaches.
+    local elev_hold = ctx.baseline.var > 0 and lines.elev
+        or math.max(lines.elev, ctx.baseline.mean * 1.5)
     local loud = ctx.baseline.held
-        or (ctx.baseline.warming and ctx.baseline.var > 0 and rps > lines.elev)
+        or (ctx.baseline.warming
+            and ctx.baseline.decay <= (1 - ctx.baseline.alpha) ^ 1.5
+            and rps > elev_hold)
     local warming = ctx.baseline.warming
     local frozen = mode ~= "normal"
     for _, dim in ipairs({ "s4", "s6", "u", "f" }) do
@@ -283,7 +312,7 @@ function _M.run(ctx, merged, now, previous)
     local from_prev = {}
 
     local function adopt(rec)
-        local id = dim_of(rec) .. "\0" .. rec.key
+        local id = state_id(rec)
         local st = ctx.states[id]
         local rec_until = rec.until_ts or 0
         if not st then
@@ -378,57 +407,85 @@ function _M.run(ctx, merged, now, previous)
     end
 
     local touched = {}
+    local shares_seeded = next(ctx.shares) ~= nil
+    local caught_ip_share = 0
+    local caught_by_s4 = {}
+    local caught_fp_share = 0
 
     local function consider(dim, meta, hard_only)
         local map = merged[dim] or {}
-        local total = totals[dim] or 0
-        if total <= 0 then
+        local raw_total = totals[dim] or 0
+        if raw_total <= 0 then
             return
         end
         -- Sampled requests per counted request in this dimension.
-        local per = (samples[dim] or total) / total
+        local per = (samples[dim] or raw_total) / raw_total
+        -- IPv4 and IPv6 share the node, so a handful of v6 requests on a
+        -- busy v4 node must be measured against global requests, not v6 alone.
+        local total = (dim == "i4" or dim == "s4" or dim == "s6")
+            and math.max(requests, raw_total) or raw_total
         for key, e in pairs(map) do
             local id = dim .. "\0" .. key
             touched[id] = true
-            local share = e.count / total
             local base = ctx.shares[id]
+            local prior = 0
+            if dim == "s4" then
+                prior = caught_by_s4[key] or 0
+            elseif dim == "f" and base ~= nil and not ctx.attack_fp[id] then
+                prior = caught_ip_share * total
+            elseif dim == "h" then
+                prior = math.min(1, caught_ip_share + caught_fp_share) * total
+            end
+            local raw_share = e.count / total
+            local eff_count = e.count - prior
+            if eff_count < 0 then
+                eff_count = 0
+            end
+            local share = eff_count / total
             local rate = 0
+            local raw_rate = 0
             if p.tick > 0 then
-                rate = e.count / p.tick
+                rate = eff_count / p.tick
+                raw_rate = e.count / p.tick
             end
             -- One sampled request at 1/16 reads as 64 rps and a tenth of a
             -- small window. A key is judged only on two or more.
-            local sampled = e.count * per >= MIN_KEY_SAMPLES
+            local sampled = eff_count * per >= MIN_KEY_SAMPLES
             ctx.share_at[id] = now
             local st = ctx.states[id]
             if st then
                 st.last_seen = now
             end
 
-            -- Judge against the baseline from before this tick. Seeding a
-            -- brand-new key is not an offense. Fingerprints also learn in
-            -- elevated mode. Attack must not teach a bot's share as normal.
+            -- Judge against the baseline from before this tick. Fingerprints
+            -- also learn in elevated mode. Attack must not teach a bot's share
+            -- as normal, and post-warmup new IPs/subnets above abs_share must
+            -- not self-seed a floor > 1.0 that grants permanent immunity.
             local seeded_now = false
             local floor = math.max(p.abs_share, (base or 0) * p.multiplier)
-            -- Warmup learns shares too, except on a tick the rate held.
-            -- Judging starts at its end, against a baseline for every key
-            -- seen so far instead of 0. A key over its floor, or under a
-            -- live decision, is not learned: a steady flood would otherwise
-            -- raise its own floor past itself within minutes.
-            local learn = not loud
+            if ctx.attack_fp[id] then
+                floor = math.max(p.abs_share, 0.5, (base or 0) * 1.5)
+            end
+            local learn = not loud and prior == 0
             -- A host is judged on its rise, not on this floor.
-            local over = dim ~= "h" and share > floor
-            if base ~= nil and (over or (st and st.stage ~= "observe")) then
+            local over = dim ~= "h" and raw_share > floor
+            local post_warmup_ip = not warming and seeded_before and shares_seeded
+                and (dim == "i4" or dim == "s4" or dim == "s6")
+            if (base ~= nil or post_warmup_ip)
+                and (over or (st and st.stage ~= "observe"))
+            then
                 learn = false
             end
             if dim == "f" then
                 if mode == "attack" then
                     learn = false
                     -- First sight during the attack. Under half the window
-                    -- is a browser, not one toolkit: remember the share and
-                    -- do not punish it. A majority fingerprint is still judged.
-                    if base == nil and share <= 0.5 then
-                        ctx.shares[id] = share
+                    -- is a browser, not one toolkit: remember the share with
+                    -- a Tight cap so a partial first bot tick cannot buy 200%
+                    -- immunity on the next tick.
+                    if base == nil and raw_share <= 0.5 then
+                        ctx.shares[id] = raw_share
+                        ctx.attack_fp[id] = true
                         seeded_now = true
                     end
                 end
@@ -437,15 +494,18 @@ function _M.run(ctx, merged, now, previous)
             end
             if learn then
                 if base == nil then
-                    ctx.shares[id] = share
+                    ctx.shares[id] = raw_share
                     seeded_now = true
                 else
-                    ctx.shares[id] = base + alpha * (share - base)
+                    ctx.shares[id] = base + alpha * (raw_share - base)
                 end
+                ctx.attack_fp[id] = nil
             end
 
+            local caught_here = false
             if manual_ids[id] then
                 -- operator block wins over a fresh automatic one
+                caught_here = true
             elseif dim == "h" then
                 -- Absolute rise, not a multiple: 1% -> 30% and 40% -> 70% both
                 -- count. A host first seen during a surge is judged against 0.
@@ -476,13 +536,12 @@ function _M.run(ctx, merged, now, previous)
                     escalation.step(st, false, 0, p, now, nil)
                     hold(id, st)
                 end
-            elseif dim == "i4" and p.hard_ip_rps and rate > p.hard_ip_rps
+            elseif (dim == "i4" or dim == "s6") and p.hard_ip_rps and raw_rate > p.hard_ip_rps
                 and (hard_only or share <= floor)
             then
                 -- Warmup has no share baseline. After it, a flood that was
                 -- already running is in its own baseline. Either way cap one
-                -- IPv4 address, not a subnet total: a /24 over the same
-                -- number is a busy NAT.
+                -- IPv4 /32 or IPv6 /64, not a /24 NAT.
                 if not st then
                     st = escalation.new(incident(ctx))
                     ctx.states[id] = st
@@ -494,7 +553,8 @@ function _M.run(ctx, merged, now, previous)
                     st.streak = 0
                 end
                 st.last_seen = now
-                emit(id, st, key, meta, share, base, rate, "hard_ip")
+                emit(id, st, key, meta, raw_share, base, raw_rate, "hard_ip")
+                caught_here = true
             elseif not hard_only and not seeded_now and not warming
                 and rate > p.min_key_rps and sampled
             then
@@ -512,13 +572,28 @@ function _M.run(ctx, merged, now, previous)
                     local conf = confidence_of(share, floor, st.streak)
                     escalation.step(st, true, conf, p, now, nil, api_only)
                     emit(id, st, key, meta, share, base, rate, "heavy_hitter")
+                    caught_here = st.stage ~= "observe"
                 elseif st then
                     escalation.step(st, false, 0, p, now, nil)
                     hold(id, st)
+                    caught_here = st.stage ~= "observe"
                 end
             elseif st then
                 escalation.step(st, false, 0, p, now, nil)
                 hold(id, st)
+                caught_here = st.stage ~= "observe"
+            end
+
+            if caught_here and eff_count > 0 then
+                if dim == "i4" then
+                    caught_ip_share = caught_ip_share + share
+                    local pfx = key:sub(1, 3)
+                    caught_by_s4[pfx] = (caught_by_s4[pfx] or 0) + eff_count
+                elseif dim == "s4" or dim == "s6" then
+                    caught_ip_share = caught_ip_share + share
+                elseif dim == "f" then
+                    caught_fp_share = caught_fp_share + share
+                end
             end
         end
     end
@@ -553,6 +628,7 @@ function _M.run(ctx, merged, now, previous)
         if now - seen_at > idle_after and not ctx.states[id] then
             ctx.shares[id] = nil
             ctx.share_at[id] = nil
+            ctx.attack_fp[id] = nil
         else
             kept = kept + 1
         end
@@ -569,8 +645,10 @@ function _M.run(ctx, merged, now, previous)
         end
         table.sort(old, function(a, b) return a[2] < b[2] end)
         for i = 1, math.min(#old, kept - math.floor(MAX_SHARES * 0.9)) do
-            ctx.shares[old[i][1]] = nil
-            ctx.share_at[old[i][1]] = nil
+            local k = old[i][1]
+            ctx.shares[k] = nil
+            ctx.share_at[k] = nil
+            ctx.attack_fp[k] = nil
         end
     end
 
@@ -580,6 +658,9 @@ function _M.run(ctx, merged, now, previous)
             list[#list + 1] = rec
         end
     end
+    table.sort(list, function(a, b)
+        return (a.incident or "") < (b.incident or "")
+    end)
 
     return {
         mode = mode,

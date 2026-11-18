@@ -121,11 +121,11 @@ function _M.update(b, rps, now, entropy_attack)
     local want_attack = ready and (entropy_ok or rps > atk_line)
     local want_elev = ready and (rps > elev_line)
 
-    -- During warmup an attack tick is not learned either. It needs a spread
-    -- and history worth one sample, so a provisional or very stale seed is
-    -- still replaced.
-    local held = warming and b.var > 0 and b.decay <= 1 - b.alpha
-        and rps > atk_line
+    -- During warmup an attack tick is not learned either. Once at least two
+    -- intervals have decayed past the initial seed, hold a spike above the
+    -- attack line (with a 2x floor when steady counts left variance at zero).
+    local atk_hold = b.var > 0 and atk_line or max(atk_line, b.mean * 2)
+    local held = warming and b.decay <= (1 - b.alpha) ^ 1.5 and rps > atk_hold
     b.held = held
 
     local mode = b.mode

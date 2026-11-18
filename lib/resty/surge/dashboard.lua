@@ -57,8 +57,12 @@ const $ = (s) => document.querySelector(s);
 const url = location.pathname;
 async function load() {
   try {
-    const r = await fetch(url, { cache: "no-store" });
+    const r = await fetch(url, {
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+    });
     const d = await r.json();
+    if (d.error) throw new Error(d.error);
     const mode = $("#mode");
     mode.className = d.mode || "";
     mode.textContent = (d.mode || "?") + (d.dry_run ? " (dry run)" : "")

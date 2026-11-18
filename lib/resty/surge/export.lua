@@ -50,12 +50,29 @@ local function masked(key, bits, len)
     return head .. string.rep("\0", len - full)
 end
 
+local function overlaps_trusted(fam, key, bits, trusted, len)
+    if not trusted then
+        return false
+    end
+    local v6 = fam == "v6"
+    for i = 1, #trusted do
+        local t = trusted[i]
+        if (t.v6 and true or false) == v6 then
+            local mb = bits < t.bits and bits or t.bits
+            if masked(key, mb, len) == masked(t.bin, mb, len) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 -- One line: family, prefix length, address, seconds of ttl, incident.
 -- nft rejects a whole batch with "conflicting intervals" when one element
 -- overlaps another, so a network inside one already listed is left out and
 -- the same network twice keeps the longer ttl. The inner one is written
 -- again once the outer one expires and the list is republished.
-function _M.lines(list, now, min_confidence)
+function _M.lines(list, now, min_confidence, trusted)
     local floor_c = min_confidence or 0.9
     local cand = {}
     for i = 1, #(list or {}) do
@@ -74,7 +91,7 @@ function _M.lines(list, now, min_confidence)
                 else
                     ttl = r.ttl or 0
                 end
-                if key and ttl > 0 then
+                if key and ttl > 0 and not overlaps_trusted(r.family, key, bits, trusted, len) then
                     cand[#cand + 1] = { fam = r.family, bits = bits, key = key,
                         ttl = ttl, incident = r.incident or "-" }
                 end
@@ -118,8 +135,8 @@ function _M.lines(list, now, min_confidence)
     return out
 end
 
-function _M.write(path, list, now, min_confidence)
-    local lines = _M.lines(list, now, min_confidence)
+function _M.write(path, list, now, min_confidence, trusted)
+    local lines = _M.lines(list, now, min_confidence, trusted)
     local body = table.concat(lines, "\n")
     if #lines > 0 then
         body = body .. "\n"

@@ -847,4 +847,127 @@ describe("analyzer", function()
         assert(rec, "block missing on the next tick")
         assert((rec.confidence or 0) > 0.5, tostring(rec.confidence))
     end)
+
+    it("does not let a post-warmup flood self-seed permanent immunity below elev_line", function()
+        local p = require("resty.surge.presets").copy("balanced")
+        local ctx = analyzer.new(p)
+        baseline.restore(ctx.baseline, {
+            mean = 1000, var = 400 * 400, mode = "normal", seeded = true,
+            started_at = 0, updated_at = 1000, decay = 0,
+        }, 1000)
+        analyzer.run(ctx, {
+            i4 = { [nat] = { key = nat, count = 25, error = 0 } },
+            _totals = { i4 = 250 },
+        }, 1000.25, nil)
+        local snap
+        for i = 2, 16 do
+            snap = analyzer.run(ctx, {
+                i4 = {
+                    [nat] = { key = nat, count = 25, error = 0 },
+                    [attacker] = { key = attacker, count = 225, error = 0 },
+                },
+                _totals = { i4 = 475 },
+            }, 1000 + i * 0.25, snap and snap.list)
+        end
+        assert(find(snap.list, attacker, "block"),
+            "post-warmup heavy IP self-seeded immunity")
+    end)
+
+    it("does not block a small IPv6 client on a busy IPv4 node", function()
+        local p = params()
+        local ctx = analyzer.new(p)
+        local v6_a = "\32\1\13\184\0\0\0\1"
+        local v6_b = "\32\1\13\184\0\0\0\2"
+        analyzer.run(ctx, {
+            i4 = { [nat] = { key = nat, count = 50, error = 0 } },
+            s6 = {
+                [v6_a] = { key = v6_a, count = 1, error = 0 },
+                [v6_b] = { key = v6_b, count = 19, error = 0 },
+            },
+            _totals = { i4 = 2500, i6 = 20, s4 = 2500, s6 = 20 },
+        }, 1, nil)
+        local snap
+        for i = 2, 10 do
+            snap = analyzer.run(ctx, {
+                i4 = { [nat] = { key = nat, count = 50, error = 0 } },
+                s6 = { [v6_a] = { key = v6_a, count = 6, error = 0 } },
+                _totals = { i4 = 2500, i6 = 6, s4 = 2500, s6 = 6 },
+            }, 1 + i * 0.25, snap and snap.list)
+        end
+        assert(find(snap.list, v6_a) == nil,
+            "0.24% IPv6 user was flagged against family-only total")
+    end)
+
+    it("isolates a single-IP flood without blocking its browser fingerprint or site", function()
+        local p = params()
+        local ctx = analyzer.new(p)
+        local now = 0
+        for _ = 1, 20 do
+            now = now + 0.25
+            analyzer.run(ctx, {
+                i4 = { [nat] = { key = nat, count = 20, error = 0 } },
+                s4 = { [nat:sub(1, 3)] = { key = nat:sub(1, 3), count = 20, error = 0 } },
+                f = {
+                    ["chrome"] = { key = "chrome", count = 95, error = 0 },
+                    ["firefox"] = { key = "firefox", count = 5, error = 0 },
+                },
+                h = {
+                    ["main.io"] = { key = "main.io", count = 99, error = 0 },
+                    ["victim.io"] = { key = "victim.io", count = 1, error = 0 },
+                },
+                _totals = { i4 = 100, s4 = 100, f = 100, h = 100 },
+            }, now, nil)
+        end
+        local snap
+        for _ = 1, 12 do
+            now = now + 0.25
+            snap = analyzer.run(ctx, {
+                i4 = {
+                    [nat] = { key = nat, count = 20, error = 0 },
+                    [attacker] = { key = attacker, count = 1000, error = 0 },
+                },
+                s4 = {
+                    [nat:sub(1, 3)] = { key = nat:sub(1, 3), count = 20, error = 0 },
+                    [attacker:sub(1, 3)] = { key = attacker:sub(1, 3), count = 1002, error = 0 },
+                },
+                f = {
+                    ["chrome"] = { key = "chrome", count = 95, error = 0 },
+                    ["firefox"] = { key = "firefox", count = 1005, error = 0 },
+                },
+                h = {
+                    ["main.io"] = { key = "main.io", count = 99, error = 0 },
+                    ["victim.io"] = { key = "victim.io", count = 1001, error = 0 },
+                },
+                _totals = { i4 = 1100, s4 = 1100, f = 1100, h = 1100 },
+            }, now, snap and snap.list)
+        end
+        assert(find(snap.list, attacker, "block"), "single-IP attacker not blocked")
+        assert(find(snap.list, "firefox") == nil, "single IP blocked Firefox globally")
+        assert(find(snap.list, "victim.io") == nil, "single IP triggered site challenge")
+        assert(find(snap.list, attacker:sub(1, 3)) == nil, "single IP blocked whole /24")
+    end)
+
+    it("deduplicates a 4-byte manual /24 block against 3-byte s4 keys", function()
+        local clientip = require "resty.surge.clientip"
+        local p = params()
+        local ctx = analyzer.new(p)
+        local rule = clientip.parse_cidr("10.0.0.0/24")
+        local manual = {
+            family = "v4", key = rule.bin, bits = 24, action = "block",
+            reason = "manual", manual = true, until_ts = 5000, incident = "srg-m24",
+        }
+        analyzer.run(ctx, {
+            s4 = { [nat:sub(1, 3)] = { key = nat:sub(1, 3), count = 20, error = 0 } },
+            _totals = { i4 = 100, s4 = 100 },
+        }, 1, { manual })
+        local snap = { list = { manual } }
+        for i = 2, 10 do
+            snap = analyzer.run(ctx, {
+                s4 = { [attacker:sub(1, 3)] = { key = attacker:sub(1, 3), count = 1000, error = 0 } },
+                _totals = { i4 = 1000, s4 = 1000 },
+            }, 1 + i * 0.25, snap.list)
+        end
+        assert(#snap.list == 1 and snap.list[1].incident == "srg-m24",
+            "manual /24 did not suppress duplicate auto /24 decision")
+    end)
 end)
