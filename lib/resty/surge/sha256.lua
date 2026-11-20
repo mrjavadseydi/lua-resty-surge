@@ -55,6 +55,9 @@ local function load32(s, i)
     return bor(lshift(a, 24), lshift(b, 16), lshift(c, 8), d)
 end
 
+local W = {}
+local IP, OP = {}, {}
+
 local function pure_sha256(msg)
     local len = #msg
     local bits = len * 8
@@ -64,7 +67,7 @@ local function pure_sha256(msg)
 
     local h0, h1, h2, h3 = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
     local h4, h5, h6, h7 = 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-    local w = {}
+    local w = W
 
     for off = 1, #msg, 64 do
         for i = 1, 16 do
@@ -108,16 +111,16 @@ local function pure_hmac(key, msg)
     if #key < 64 then
         key = key .. rep("\0", 64 - #key)
     end
-    local ip, op = {}, {}
+    local ip, op = IP, OP
     for i = 1, 64 do
         local b = byte(key, i)
         ip[i] = char(bxor(b, 0x36))
         op[i] = char(bxor(b, 0x5c))
     end
-    return pure_sha256(table.concat(op) .. pure_sha256(table.concat(ip) .. msg))
+    return pure_sha256(table.concat(op, "", 1, 64) .. pure_sha256(table.concat(ip, "", 1, 64) .. msg))
 end
 
-local openssl_digest, openssl_hmac
+local openssl_digest, openssl_hmac, resty_sha256, resty_str
 local ok_d, digest_mod = pcall(require, "resty.openssl.digest")
 if ok_d then
     openssl_digest = digest_mod
@@ -125,6 +128,14 @@ end
 local ok_h, hmac_mod = pcall(require, "resty.openssl.hmac")
 if ok_h then
     openssl_hmac = hmac_mod
+end
+local ok_rs, rs_mod = pcall(require, "resty.sha256")
+if ok_rs and type(rs_mod) == "table" and rs_mod.new then
+    resty_sha256 = rs_mod
+end
+local ok_st, st_mod = pcall(require, "resty.string")
+if ok_st and type(st_mod) == "table" and st_mod.to_hex then
+    resty_str = st_mod
 end
 
 function _M.pure(msg)
@@ -138,6 +149,12 @@ end
 function _M.sha256(msg)
     if openssl_digest then
         local d = openssl_digest.new("sha256")
+        if d then
+            d:update(msg)
+            return d:final()
+        end
+    elseif resty_sha256 then
+        local d = resty_sha256:new()
         if d then
             d:update(msg)
             return d:final()
@@ -157,12 +174,16 @@ function _M.hmac(key, msg)
     return pure_hmac(key, msg)
 end
 
+local hex_parts = {}
 function _M.hex(bin)
-    local parts = {}
-    for i = 1, #bin do
-        parts[i] = format("%02x", byte(bin, i))
+    if resty_str then
+        return resty_str.to_hex(bin)
     end
-    return table.concat(parts)
+    local n = #bin
+    for i = 1, n do
+        hex_parts[i] = format("%02x", byte(bin, i))
+    end
+    return table.concat(hex_parts, "", 1, n)
 end
 
 -- Leading zero bits of a raw digest. Used by the proof-of-work check.

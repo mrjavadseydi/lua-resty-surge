@@ -133,6 +133,55 @@ local clean_ja4 = memo(function(ja)
     return ja
 end)
 
+-- Scratch for parse_raw, presence and capture. Filled and consumed within one
+-- call; nothing here yields, so one set per worker is enough.
+local order_buf, seen_buf, fields_buf, codes_buf = {}, {}, {}, {}
+
+-- Pure byte/plain-find cookie name check: avoids allocating Cookie substrings,
+-- gmatch closures, and LuaJIT NYI pattern aborts.
+local function foreign_cookie_bytes(s, from, to)
+    local pos = from
+    while pos <= to do
+        local semi = find(s, ";", pos, true)
+        local seg_end = (semi and semi <= to) and (semi - 1) or to
+        local ns = pos
+        while ns <= seg_end do
+            local b = byte(s, ns)
+            if b ~= 32 and b ~= 9 then
+                break
+            end
+            ns = ns + 1
+        end
+        if ns <= seg_end then
+            local ne = ns
+            while ne <= seg_end do
+                local b = byte(s, ne)
+                if b == 61 or b == 32 or b == 9 then
+                    break
+                end
+                ne = ne + 1
+            end
+            local nlen = ne - ns
+            if nlen > 0 then
+                -- "srg_pow" = 115, 114, 103, 95, 112, 111, 119
+                if nlen ~= 7
+                    or byte(s, ns) ~= 115
+                    or byte(s, ns + 1) ~= 114
+                    or byte(s, ns + 2) ~= 103
+                    or byte(s, ns + 3) ~= 95
+                    or byte(s, ns + 4) ~= 112
+                    or byte(s, ns + 5) ~= 111
+                    or byte(s, ns + 6) ~= 119
+                then
+                    return true
+                end
+            end
+        end
+        pos = seg_end + 2
+    end
+    return false
+end
+
 -- The challenge cookie must not change the key. A solved browser would
 -- otherwise become a new fingerprint and miss the decision it just passed.
 function _M.foreign_cookie(value)
@@ -147,27 +196,12 @@ function _M.foreign_cookie(value)
     if type(value) ~= "string" or value == "" then
         return false
     end
-    -- Nearly every Cookie header lacks srg_pow: any name at all is foreign.
-    if not find(value, "srg_pow", 1, true) then
-        for i = 1, #value do
-            local b = byte(value, i)
-            if b ~= 32 and b ~= 59 and b ~= 9 then
-                return true
-            end
-        end
-        return false
-    end
-    for part in value:gmatch("[^;]+") do
-        local name = part:match("^%s*([^=;%s]+)")
-        if name and name ~= "srg_pow" then
-            return true
-        end
-    end
-    return false
+    return foreign_cookie_bytes(value, 1, #value)
 end
 
 function _M.presence(headers)
-    local codes = {}
+    local codes = codes_buf
+    clear(codes)
     for name, code in pairs(CODE) do
         if headers[name] ~= nil
             and (code ~= "c" or _M.foreign_cookie(headers[name]))
@@ -179,14 +213,10 @@ function _M.presence(headers)
     return table.concat(codes)
 end
 
--- Scratch for parse_raw and capture. Filled and consumed within one call;
--- nothing here yields, so one set per worker is enough.
-local order_buf, seen_buf, fields_buf = {}, {}, {}
-
 -- `raw` is the header block without the request line (raw_header(true)).
--- Walks it by index: no string per line, and a value is cut only for the
--- three headers the key reads. Header names are short and repeat, so their
--- sub() is usually an interned hit. `out` is filled if given.
+-- Walks it by index: no string per line, and a value is cut only for UA and
+-- Accept-Language (Cookie is scanned in-place). Header names are short and
+-- repeat, so their sub() is usually an interned hit. `out` is filled if given.
 function _M.parse_raw(raw, cap, out)
     cap = cap or _M.CAP
     raw = raw or ""
@@ -211,7 +241,6 @@ function _M.parse_raw(raw, cap, out)
             local colon = find(raw, ":", pos, true)
             if colon and colon > pos and colon < stop then
                 local code = name_code(sub(raw, pos, colon - 1)) or nil
-                local value
                 if (code == "u" and not ua) or (code == "l" and not lang)
                     or (code == "c" and not cookie)
                 then
@@ -223,12 +252,11 @@ function _M.parse_raw(raw, cap, out)
                         end
                         vs = vs + 1
                     end
-                    value = sub(raw, vs, stop - 1)
                     if code == "u" then
-                        ua = value
+                        ua = sub(raw, vs, stop - 1)
                     elseif code == "l" then
-                        lang = value
-                    elseif _M.foreign_cookie(value) then
+                        lang = sub(raw, vs, stop - 1)
+                    elseif foreign_cookie_bytes(raw, vs, stop - 1) then
                         cookie = true
                     else
                         -- A Cookie line holding only srg_pow is not in the
@@ -294,20 +322,17 @@ function _M.capture()
     elseif ver >= 1 then
         http = "10"
     end
-    local fields
+    local fields = fields_buf
+    clear(fields)
     if ver > 0 and ver < 2 then
-        fields = fields_buf
-        clear(fields)
         _M.parse_raw(ngx.req.raw_header(true), _M.CAP, fields)
     else
         local h = ngx.req.get_headers(_M.CAP) or {}
-        fields = {
-            ordered = false,
-            presence = _M.presence(h),
-            ua = one(h["user-agent"]),
-            lang = one(h["accept-language"]),
-            cookie = _M.foreign_cookie(h["cookie"]),
-        }
+        fields.ordered = false
+        fields.presence = _M.presence(h)
+        fields.ua = one(h["user-agent"])
+        fields.lang = one(h["accept-language"])
+        fields.cookie = _M.foreign_cookie(h["cookie"])
     end
     fields.method = ngx.req.get_method()
     fields.http = http

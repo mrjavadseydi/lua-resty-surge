@@ -406,4 +406,201 @@ describe("protect request path", function()
             }) == 403)
         end)
     end)
+
+    it("reuses pass_cache across /24 neighbors without re-running HMAC", function()
+        local hmac_calls = 0
+        local orig_valid = challenge.valid_value
+        challenge.valid_value = function(...)
+            hmac_calls = hmac_calls + 1
+            return orig_valid(...)
+        end
+        local ok, err = pcall(function()
+            with_surge({ advanced = { pow_bits = 4, sample = 1 } }, function(surge, request)
+                assert(surge._publish({
+                    { host = "victim.io", action = "challenge", reason = "host_surge", manual = false },
+                }, "attack"))
+                local cookie = "srg_pow=" .. challenge.issue(
+                    "\10\1\2\9", 1000, 1200, 4, 1, "unit-test-secret-key-0123456789abcdef")
+
+                local code = request({
+                    binary_remote_addr = "\10\1\2\9",
+                    uri = "/",
+                    request_uri = "/",
+                    http_cookie = cookie,
+                    host = "victim.io",
+                })
+                assert(code == 200 and hmac_calls == 1,
+                    "expected 200 and 1 HMAC on first client, got " .. tostring(code) .. "/" .. hmac_calls)
+
+                -- Another host in the same /24 shares the cached subnet verification.
+                code = request({
+                    binary_remote_addr = "\10\1\2\42",
+                    uri = "/",
+                    request_uri = "/",
+                    http_cookie = cookie,
+                    host = "victim.io",
+                })
+                assert(code == 200 and hmac_calls == 1,
+                    "expected pass_cache /24 hit without extra HMAC, got " .. tostring(code) .. "/" .. hmac_calls)
+
+                -- A host in another /24 misses the prefix check and is rejected.
+                code = request({
+                    binary_remote_addr = "\10\1\3\42",
+                    uri = "/",
+                    request_uri = "/",
+                    http_cookie = cookie,
+                    host = "victim.io",
+                })
+                assert(code == 403 and hmac_calls == 2,
+                    "expected 403 and re-verification on different /24, got " .. tostring(code) .. "/" .. hmac_calls)
+            end)
+        end)
+        challenge.valid_value = orig_valid
+        if not ok then error(err, 0) end
+    end)
+
+    it("preserves full decision fields for on_block on 429 limit responses", function()
+        local seen
+        with_surge({
+            api = { "/api/" },
+            on_block = function(dec) seen = dec end,
+            advanced = { pow_bits = 4, sample = 1, limit_rps = 1, gcra_burst = 1 },
+        }, function(surge, request)
+            assert(surge._publish({
+                { host = "victim.io", action = "challenge", reason = "host_surge", manual = false },
+            }, "attack"))
+            assert(request({
+                binary_remote_addr = "\10\2\3\4",
+                uri = "/api/items",
+                request_uri = "/api/items",
+                host = "victim.io",
+            }) == 200)
+            local code = request({
+                binary_remote_addr = "\10\2\3\4",
+                uri = "/api/items",
+                request_uri = "/api/items",
+                host = "victim.io",
+            })
+            assert(code == 429, "expected 429, got " .. tostring(code))
+            assert(seen and seen.family == "host" and seen.key == "victim.io",
+                "on_block lost decision identity on 429")
+            assert(seen.reason == "host_surge" and seen.action == "challenge" and seen.incident,
+                "on_block lost decision metadata on 429")
+        end)
+    end)
+
+    it("early() aborts blocked peers before calling ja4.capture()", function()
+        local ja4 = require "resty.surge.ja4"
+        local saved_ssl_mod = package.loaded["ngx.ssl"]
+        local saved_ssl_pre = package.preload["ngx.ssl"]
+        local orig_avail = ja4.available
+        local orig_capture = ja4.capture
+        local peer_raw = "\203\0\113\50"
+        local capture_calls = 0
+
+        package.loaded["ngx.ssl"] = nil
+        package.preload["ngx.ssl"] = function()
+            return {
+                raw_client_addr = function() return peer_raw, "inet" end,
+            }
+        end
+        ja4.available = function() return true end
+        ja4.capture = function()
+            capture_calls = capture_calls + 1
+            return "t13d010100_aaaabbbbcccc_ddddeeeeffff"
+        end
+
+        local ok, err = pcall(function()
+            with_surge({ advanced = { pow_bits = 4, sample = 1 } }, function(surge)
+                assert(surge._publish({
+                    { cidr = "203.0.113.50/32", action = "block", reason = "manual" },
+                }, "normal"))
+
+                ngx.ctx = {}
+                local rc = surge.early()
+                assert(rc == ngx.ERROR, "expected blocked handshake to abort: " .. tostring(rc))
+                assert(capture_calls == 0, "called ja4.capture on blocked peer " .. capture_calls .. " times")
+                assert(ngx.ctx.ja4 == nil, "set ngx.ctx.ja4 on blocked peer")
+
+                peer_raw = "\203\0\113\51"
+                ngx.ctx = {}
+                rc = surge.early()
+                assert(rc == nil, "allowed peer aborted")
+                assert(capture_calls == 1, "expected 1 ja4.capture for allowed peer")
+                assert(ngx.ctx.ja4 == "t13d010100_aaaabbbbcccc_ddddeeeeffff")
+            end)
+        end)
+
+        ja4.available = orig_avail
+        ja4.capture = orig_capture
+        package.loaded["ngx.ssl"] = saved_ssl_mod
+        package.preload["ngx.ssl"] = saved_ssl_pre
+        if not ok then error(err, 0) end
+    end)
+
+    it("suppresses 1 Hz snapshot republishes until half an automatic decision TTL elapses", function()
+        with_surge({
+            advanced = {
+                tick = 1, warmup = 2, ttl_base = 60, cooldown = 30,
+                consecutive = 1, min_rps = 10, min_key_rps = 5,
+                host_share_rise = 0.2, abs_share = 0.5, multiplier = 10,
+                confidence_skip = 0.5, sample = 1, pow_bits = 4, chal_ignore = 0,
+            },
+        }, function(surge, request, dict, tick)
+            local orig_raw = ngx.req.raw_header
+            local cur_id = 0
+            ngx.req.raw_header = function()
+                return "user-agent: Bot/" .. cur_id .. "\r\naccept: text/html\r\n"
+            end
+            local ok, err = pcall(function()
+                local function send(host, n, offset)
+                    for i = 1, n do
+                        local id = i + (offset or 0)
+                        cur_id = id
+                        request({
+                            binary_remote_addr = string.char(10, id % 256, math.floor(id / 256) % 256, 1),
+                            uri = "/p/" .. id,
+                            request_uri = "/p/" .. id,
+                            host = host,
+                        })
+                    end
+                end
+
+                -- Warm up steady baseline across a.io and b.io.
+                for t = 1, 3 do
+                    local n = (t % 2 == 0) and 20 or 30
+                    send("a.io", n, t * 100)
+                    send("b.io", n, t * 100 + 50)
+                    tick(1)
+                end
+                local v_before = dict:get("v:dec") or 0
+
+                -- Sudden spike on victim.io climbs limit -> challenge on ticks 1..2.
+                send("victim.io", 200, 1000)
+                tick(1)
+                send("victim.io", 200, 1200)
+                tick(1)
+                local v_pub = dict:get("v:dec") or 0
+                assert(v_pub > v_before, "expected automatic host decision publish")
+
+                -- Ongoing identical surge ticks before half TTL (30s) must not republish.
+                for i = 1, 20 do
+                    send("victim.io", 200, 1400 + i * 200)
+                    tick(1)
+                    assert(dict:get("v:dec") == v_pub,
+                        "republished prematurely at +" .. i .. "s (v:dec=" .. tostring(dict:get("v:dec")) .. ")")
+                end
+
+                -- Once remaining published TTL drops below 0.5 * ttl_base (30s), republish refreshes it.
+                for _ = 1, 12 do
+                    send("victim.io", 200, 6000)
+                    tick(1)
+                end
+                assert(dict:get("v:dec") > v_pub,
+                    "did not refresh decision after half TTL elapsed")
+            end)
+            ngx.req.raw_header = orig_raw
+            if not ok then error(err, 0) end
+        end)
+    end)
 end)

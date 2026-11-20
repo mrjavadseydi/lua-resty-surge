@@ -9,6 +9,15 @@
 
 local sha = require "resty.surge.sha256"
 
+local ok_clear, table_clear = pcall(require, "table.clear")
+if not ok_clear then
+    function table_clear(t)
+        for k in pairs(t) do
+            t[k] = nil
+        end
+    end
+end
+
 local _M = {}
 
 local GREASE = {
@@ -28,15 +37,33 @@ local VER = {
 }
 local RANK = { ["13"] = 6, ["12"] = 5, ["11"] = 4, ["10"] = 3, ["s3"] = 2, ["s2"] = 1 }
 
+local COUNT2 = {}
+for i = 0, 99 do
+    COUNT2[i] = string.format("%02d", i)
+end
+
+local hex4_cache, hex4_n = {}, 0
 local function hex4(n)
-    return string.format("%04x", n)
+    local v = hex4_cache[n]
+    if not v then
+        v = string.format("%04x", n)
+        if hex4_n >= 1024 then
+            table_clear(hex4_cache)
+            hex4_n = 0
+        end
+        hex4_cache[n] = v
+        hex4_n = hex4_n + 1
+    end
+    return v
 end
 
 local function count2(n)
-    if n > 99 then
+    if n < 0 then
+        n = 0
+    elseif n > 99 then
         n = 99
     end
-    return string.format("%02d", n)
+    return COUNT2[n]
 end
 
 local function alnum(b)

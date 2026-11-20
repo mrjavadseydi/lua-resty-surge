@@ -223,13 +223,25 @@ local function body_hash(body)
     return c
 end
 
-function _M.read_list(path, format)
+function _M.hash_file(path)
     local f = io.open(path, "rb")
     if not f then
         return nil
     end
     local body = f:read("*a") or ""
     f:close()
+    return body_hash(body), body
+end
+
+function _M.read_list(path, format, body)
+    if not body then
+        local f = io.open(path, "rb")
+        if not f then
+            return nil
+        end
+        body = f:read("*a") or ""
+        f:close()
+    end
     local parsed = _M.parse(body, format or "cidr")
     return parsed.cidrs, body_hash(body)
 end

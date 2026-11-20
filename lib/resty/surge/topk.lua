@@ -71,7 +71,7 @@ function _M.new(k, gate)
     end
     local slots = {}
     for i = 1, k do
-        slots[i] = { key = nil, count = 0, error = 0 }
+        slots[i] = { key = nil, count = 0, error = 0, hash = nil }
     end
     return {
         k = k,
@@ -83,9 +83,48 @@ function _M.new(k, gate)
         min_ties = 0,
         gate = gate,
         replacements = 0,
-        -- hash -> slot, for prefix keys that must not be allocated to be found
+        -- hash -> unique slot (> 0) or -count (< 0) on collision, for O(1) prefix lookups
         hashes = {},
+        unhashed = 0,
     }
+end
+
+local function hash_link(hashes, h, slot)
+    local cur = hashes[h]
+    if cur == nil then
+        hashes[h] = slot
+    elseif cur > 0 then
+        if cur ~= slot then
+            hashes[h] = -2
+        end
+    else
+        hashes[h] = cur - 1
+    end
+end
+
+local function hash_unlink(tk, h, evicted_slot)
+    local hashes = tk.hashes
+    local cur = hashes[h]
+    if cur == nil then
+        return
+    end
+    if cur > 0 then
+        if cur == evicted_slot then
+            hashes[h] = nil
+        end
+    elseif cur == -2 then
+        local slots = tk.slots
+        local found
+        for i = 1, tk.used do
+            if i ~= evicted_slot and slots[i].hash == h then
+                found = i
+                break
+            end
+        end
+        hashes[h] = found
+    else
+        hashes[h] = cur + 1
+    end
 end
 
 local function same_prefix(key, full, n)
@@ -112,19 +151,31 @@ function _M.add_prefix(tk, full, nbytes, hash, weight, allow_new)
 
     local hashes = tk.hashes
     local idx = hashes[hash]
-    if idx then
+    if idx == nil then
+        if tk.unhashed == 0 then
+            if not allow_new then
+                return false
+            end
+            return _M.add(tk, sub(full, 1, nbytes), weight, true, hash)
+        end
+    elseif idx > 0 then
         local e = tk.slots[idx]
         if e and same_prefix(e.key, full, nbytes) then
-            return _M.add(tk, e.key, weight)
+            return _M.add(tk, e.key, weight, nil, hash)
+        end
+        if tk.unhashed == 0 then
+            if not allow_new then
+                return false
+            end
+            return _M.add(tk, sub(full, 1, nbytes), weight, true, hash)
         end
     end
 
     local slots = tk.slots
     for i = 1, tk.used do
         local e = slots[i]
-        if same_prefix(e.key, full, nbytes) then
-            hashes[hash] = i
-            return _M.add(tk, e.key, weight)
+        if (e.hash == hash or e.hash == nil) and same_prefix(e.key, full, nbytes) then
+            return _M.add(tk, e.key, weight, nil, hash)
         end
     end
 
@@ -132,19 +183,11 @@ function _M.add_prefix(tk, full, nbytes, hash, weight, allow_new)
         return false
     end
 
-    local key = sub(full, 1, nbytes)
-    local ok = _M.add(tk, key, weight, true)
-    if ok then
-        local slot = tk.index[key]
-        if slot then
-            hashes[hash] = slot
-        end
-    end
-    return ok
+    return _M.add(tk, sub(full, 1, nbytes), weight, true, hash)
 end
 
 -- `admit`, when given, is the caller's gate decision and replaces tk.gate.
-function _M.add(tk, key, weight, admit)
+function _M.add(tk, key, weight, admit, hash)
     weight = weight or 1
     if weight <= 0 then
         return false
@@ -154,6 +197,11 @@ function _M.add(tk, key, weight, admit)
     local idx = index[key]
     if idx then
         local e = tk.slots[idx]
+        if hash ~= nil and e.hash == nil then
+            e.hash = hash
+            tk.unhashed = tk.unhashed - 1
+            hash_link(tk.hashes, hash, idx)
+        end
         local before = e.count
         e.count = before + weight
         if before == tk.min_c then
@@ -182,7 +230,13 @@ function _M.add(tk, key, weight, admit)
         e.key = key
         e.count = weight
         e.error = 0
+        e.hash = hash
         index[key] = slot
+        if hash ~= nil then
+            hash_link(tk.hashes, hash, slot)
+        else
+            tk.unhashed = tk.unhashed + 1
+        end
         if tk.used == 1 or weight < tk.min_c then
             tk.min_i = slot
             tk.min_c = weight
@@ -197,10 +251,21 @@ function _M.add(tk, key, weight, admit)
     local e = slots[mi]
     local min = e.count
     index[e.key] = nil
+    if e.hash ~= nil then
+        hash_unlink(tk, e.hash, mi)
+    else
+        tk.unhashed = tk.unhashed - 1
+    end
     e.key = key
     e.count = min + weight
     e.error = min
+    e.hash = hash
     index[key] = mi
+    if hash ~= nil then
+        hash_link(tk.hashes, hash, mi)
+    else
+        tk.unhashed = tk.unhashed + 1
+    end
     tk.replacements = tk.replacements + 1
     rescan(tk)
     return true
@@ -222,6 +287,7 @@ function _M.reset(tk)
         e.key = nil
         e.count = 0
         e.error = 0
+        e.hash = nil
     end
     table_clear(tk.index)
     table_clear(tk.hashes)
@@ -229,6 +295,7 @@ function _M.reset(tk)
     tk.min_i = 1
     tk.min_c = 0
     tk.min_ties = 0
+    tk.unhashed = 0
 end
 
 return _M

@@ -144,3 +144,48 @@ describe("caller-decided admission", function()
         assert(topk.get(tk, "a") == 2)
     end)
 end)
+
+describe("prefix hash index", function()
+    it("handles misses, hash collisions, evictions, and unhashed promotions", function()
+        local tk = topk.new(3)
+        -- Three keys sharing the same hash test -2 / -3 collision tracking.
+        assert(topk.add_prefix(tk, "/alpha/1", 6, 1001, 5, true) == true)
+        assert(tk.hashes[1001] == 1 and tk.unhashed == 0)
+
+        assert(topk.add_prefix(tk, "/beta/02", 5, 1001, 7, true) == true)
+        assert(tk.hashes[1001] == -2)
+
+        assert(topk.add_prefix(tk, "/gamma/3", 6, 1001, 9, true) == true)
+        assert(tk.hashes[1001] == -3)
+
+        -- Miss with different prefix under colliding hash is rejected when allow_new=false.
+        assert(topk.add_prefix(tk, "/delta/4", 6, 1001, 1, false) == false)
+        -- Miss on unseen hash skips scan cleanly when unhashed == 0.
+        assert(topk.add_prefix(tk, "/other/5", 6, 9999, 1, false) == false)
+
+        -- Hit increments existing prefix accurately even under 3-way collision.
+        assert(topk.add_prefix(tk, "/beta/99", 5, 1001, 2, false) == true)
+        assert(topk.get(tk, "/beta") == 9)
+
+        -- Evict "/alpha" (min count 5) via "/delta" with hash 2002: count goes -3 -> -2.
+        assert(topk.add_prefix(tk, "/delta/4", 6, 2002, 3, true) == true)
+        assert(topk.get(tk, "/alpha") == nil)
+        assert(topk.get(tk, "/delta") == 8)
+        assert(tk.hashes[1001] == -2)
+        assert(tk.hashes[2002] ~= nil and tk.hashes[2002] > 0)
+
+        -- Evict "/delta" (count 8 < 9) via unhashed key; unhashed tracks cleanly.
+        assert(topk.add(tk, "direct", 4, true) == true)
+        assert(topk.get(tk, "/delta") == nil)
+        assert(tk.hashes[2002] == nil and tk.unhashed == 1)
+
+        -- Promoting unhashed key via add_prefix links its hash and clears unhashed.
+        assert(topk.add_prefix(tk, "direct/sub", 6, 7777, 2, false) == true)
+        assert(topk.get(tk, "direct") == 14)
+        assert(tk.unhashed == 0 and tk.hashes[7777] > 0)
+
+        -- Reset clears hash and unhashed state.
+        topk.reset(tk)
+        assert(tk.used == 0 and tk.unhashed == 0 and next(tk.hashes) == nil)
+    end)
+end)

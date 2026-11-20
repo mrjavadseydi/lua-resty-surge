@@ -10,6 +10,19 @@
 
 local sha = require "resty.surge.sha256"
 
+local byte = string.byte
+local find = string.find
+local sub = string.sub
+
+local ok_clear, table_clear = pcall(require, "table.clear")
+if not ok_clear then
+    function table_clear(t)
+        for k in pairs(t) do
+            t[k] = nil
+        end
+    end
+end
+
 local _M = {}
 
 _M.NAME = "srg_pow"
@@ -17,6 +30,8 @@ _M.NAME = "srg_pow"
 -- Family-tagged truncated SHA-256. CRC32 over eight bytes maps a 64-bit
 -- space onto 32 bits, so two /64s can share a hash and one cookie. The tag
 -- keeps an IPv4 prefix from matching an IPv6 one that hashes the same.
+local pfx_cache, pfx_n = {}, 0
+
 function _M.prefix_hash(bin)
     if type(bin) ~= "string" then
         return nil
@@ -26,7 +41,19 @@ function _M.prefix_hash(bin)
     if #bin < n then
         return nil
     end
-    return (v6 and "6" or "4") .. sha.hex(sha.sha256(bin:sub(1, n))):sub(1, 16)
+    local key = sub(bin, 1, n)
+    local cached = pfx_cache[key]
+    if cached then
+        return cached
+    end
+    local h = (v6 and "6" or "4") .. sha.hex(sub(sha.sha256(key), 1, 8))
+    if pfx_n >= 1024 then
+        table_clear(pfx_cache)
+        pfx_n = 0
+    end
+    pfx_cache[key] = h
+    pfx_n = pfx_n + 1
+    return h
 end
 
 function _M.token(bin, now, ttl, bits)
@@ -35,7 +62,7 @@ function _M.token(bin, now, ttl, bits)
         return nil
     end
     local exp = math.floor(now + ttl)
-    return string.format("v1.%d.%s.%d", exp, pfx, bits)
+    return "v1." .. exp .. "." .. pfx .. "." .. math.floor(bits)
 end
 
 function _M.proof_ok(token, nonce, bits, now, bin, ttl)
@@ -95,17 +122,25 @@ function _M.find(header)
     if type(header) ~= "string" then
         return nil
     end
+    local n = #header
     local from = 1
     while true do
-        local i, j = string.find(header, NEEDLE, from, true)
+        local i, j = find(header, NEEDLE, from, true)
         if not i then
             return nil
         end
-        local before = i > 1 and string.byte(header, i - 1) or 59
+        local before = i > 1 and byte(header, i - 1) or 59
         if before == 59 or before == 32 or before == 9 then
-            local v = string.match(header, "^[^;%s]+", j + 1)
-            if v then
-                return v
+            local k = j + 1
+            while k <= n do
+                local b = byte(header, k)
+                if b == 59 or b == 32 or (b >= 9 and b <= 13) then
+                    break
+                end
+                k = k + 1
+            end
+            if k > j + 1 then
+                return sub(header, j + 1, k - 1)
             end
         end
         from = j + 1
@@ -246,9 +281,13 @@ step();
 })();
 ]]
 
-local PAGE = [[<!doctype html><meta charset=utf-8><title>Checking your browser</title>
+local PAGE_HEAD = [[<!doctype html><meta charset=utf-8><title>Checking your browser</title>
 <p>Checking your browser.</p>
-<script>var srg=[%q,%d,%s,%q];</script>
+<script>var srg=["]]
+local PAGE_MID1 = '",'
+local PAGE_MID2 = ','
+local PAGE_MID3 = ',"'
+local PAGE_TAIL = [["];</script>
 <script src="]] .. _M.SCRIPT_PATH .. [[" onerror="setTimeout(function(){location.replace(srg[2])},1000)"></script>
 ]]
 
@@ -274,13 +313,16 @@ end
 -- request_uri keeps the raw path and query. A value that is not a
 -- same-origin path is replaced so the page cannot be an open redirect.
 function _M.safe_target(uri)
-    if type(uri) ~= "string" or uri:sub(1, 1) ~= "/" or uri:sub(1, 2) == "//" then
+    if type(uri) ~= "string" or byte(uri, 1) ~= 47 or byte(uri, 2) == 47 then
         return "/"
     end
-    if uri:find("[\r\n\\#]") or uri:find("://", 1, true) then
+    if find(uri, "#", 1, true) or find(uri, "\\", 1, true)
+        or find(uri, "\r", 1, true) or find(uri, "\n", 1, true)
+        or find(uri, "://", 1, true)
+    then
         return "/"
     end
-    if uri:find("srg_pow", 1, true) or uri:find("srg_ch", 1, true) then
+    if find(uri, "srg_pow", 1, true) or find(uri, "srg_ch", 1, true) then
         uri = strip_pow_args(uri)
     end
     return uri
@@ -290,23 +332,44 @@ end
 -- a "</script>" in the request URI would close the inline script. The hex
 -- escapes parse back to the same character, so the redirect is unchanged.
 local function js_str(s)
-    s = s:gsub('"', '\\"'):gsub("<", "\\x3c"):gsub(">", "\\x3e")
+    if find(s, '"', 1, true) or find(s, "<", 1, true) or find(s, ">", 1, true) then
+        s = s:gsub('"', '\\"'):gsub("<", "\\x3c"):gsub(">", "\\x3e")
+    end
     return '"' .. s .. '"'
 end
 
+local function valid_token(token)
+    if type(token) ~= "string" then
+        return false
+    end
+    for i = 1, #token do
+        local b = byte(token, i)
+        if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90)
+            or (b >= 97 and b <= 122) or b == 46)
+        then
+            return false
+        end
+    end
+    return true
+end
+
 function _M.page(token, bits, target, method)
-    if type(token) ~= "string" or token:find("[^%w%.]") then
+    if not valid_token(token) then
         return nil
     end
     target = _M.safe_target(target)
-    if type(method) ~= "string" then
-        method = "GET"
+    if method ~= "GET" and method ~= "POST" and method ~= "HEAD" then
+        if type(method) ~= "string" then
+            method = "GET"
+        else
+            method = method:upper():gsub("[^A-Z]", "")
+            if method == "" then
+                method = "GET"
+            end
+        end
     end
-    method = method:upper():gsub("[^A-Z]", "")
-    if method == "" then
-        method = "GET"
-    end
-    return string.format(PAGE, token, bits, js_str(target), method)
+    return PAGE_HEAD .. token .. PAGE_MID1 .. math.floor(bits)
+        .. PAGE_MID2 .. js_str(target) .. PAGE_MID3 .. method .. PAGE_TAIL
 end
 
 return _M

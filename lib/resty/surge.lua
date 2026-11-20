@@ -6,6 +6,8 @@
 -- request is allowed.
 
 local byte = string.byte
+local find = string.find
+local sub = string.sub
 local config = require "resty.surge.config"
 local clientip = require "resty.surge.clientip"
 local decisions = require "resty.surge.decisions"
@@ -47,6 +49,7 @@ local trusted4, trusted6
 local sample_n = 0
 local seen_n = 0
 local sig = ""
+local published_until = {}
 local analyzer_saved = ""
 -- "analyzer_v" in the dict when this worker last saved or restored it, and
 -- when it last saved. The snapshot can be hundreds of KB: it is encoded at
@@ -61,6 +64,7 @@ local feed_rt = {
     next_check = 0,
     next_fetch = {},
     etag = {},
+    cache = {},
 }
 local err_n = 0
 local err_at = 0
@@ -74,6 +78,9 @@ local stats_degraded = {}
 local flush_reported = 0
 local stats_log_at = 0
 local name_retry = {}
+local reason_safe, reason_safe_n = {}, 0
+local known_reasons = {}
+local ja4_ok, ngx_ssl
 
 local function has_prefix(s, p)
     local n = #p
@@ -219,19 +226,42 @@ local function make_state(dict, id)
     state.analyze = on_merged
 end
 
-local function signature(snap)
+local function signature(snap, now)
     local parts = { snap.mode or "" }
     local list = snap.list or {}
+    now = now or (ngx and ngx.now() or 0)
+    local default_ttl = cfg and cfg.params and cfg.params.ttl_base or 60
     for i = 1, #list do
         local r = list[i]
-        parts[#parts + 1] = (r.incident or "")
+        local inc = r.incident or ""
+        local u = math.floor(r.until_ts or 0)
+        if not r.manual then
+            local pub = published_until[inc]
+            local ttl = r.ttl or default_ttl
+            if pub and u >= pub and (pub - now) >= ttl * 0.5 then
+                u = pub
+            end
+        end
+        parts[#parts + 1] = inc
             .. (r.action or "")
             .. (r.key or "")
             .. (r.uri or "")
             .. (r.manual and "m" or "")
-            .. tostring(math.floor(r.until_ts or 0))
+            .. tostring(u)
     end
     return table.concat(parts, "\0")
+end
+
+local function safe_reason(reason)
+    local safe = reason_safe[reason]
+    if not safe then
+        safe = reason:gsub("[^%w_:]", "_")
+        if reason_safe_n < 256 then
+            reason_safe[reason] = safe
+            reason_safe_n = reason_safe_n + 1
+        end
+    end
+    return safe
 end
 
 local function tally(kind, reason)
@@ -244,8 +274,7 @@ local function tally(kind, reason)
     elseif kind == "blocked" then
         stats_blocked = stats_blocked + 1
         if type(reason) == "string" and reason ~= "" then
-            local safe = reason:gsub("[^%w_:]", "_")
-            stats_reasons[safe] = (stats_reasons[safe] or 0) + 1
+            stats_reasons[reason] = (stats_reasons[reason] or 0) + 1
         end
     end
 end
@@ -275,12 +304,21 @@ local function flush_stats()
         shared:incr("m:blocked", stats_blocked, 0)
         stats_blocked = 0
     end
-    local pending = {}
-    for reason, n in pairs(reasons) do
-        shared:incr("m:r:" .. reason, n, 0)
-        pending[#pending + 1] = reason
+    if next(reasons) then
+        local pending = {}
+        for reason, n in pairs(reasons) do
+            local safe = safe_reason(reason)
+            shared:incr("m:r:" .. safe, n, 0)
+            if not known_reasons[safe] then
+                pending[#pending + 1] = safe
+            end
+        end
+        if #pending > 0 or next(name_retry) then
+            remember_reasons(pending)
+        end
+    elseif next(name_retry) then
+        remember_reasons({})
     end
-    remember_reasons(pending)
     if next(stats_degraded) then
         for op, n in pairs(stats_degraded) do
             shared:incr("m:degraded:" .. op, n, 0)
@@ -305,9 +343,25 @@ end
 -- cannot each write a copy that drops the other's new reason.
 function remember_reasons(pending)
     for i = 1, #pending do
-        name_retry[pending[i]] = true
+        local r = pending[i]
+        if not known_reasons[r] then
+            name_retry[r] = true
+        end
     end
     if not shared or not next(name_retry) then
+        return
+    end
+    local existing = shared:get("m:reason-names") or ""
+    local need = false
+    for reason in pairs(name_retry) do
+        if metrics.has_line(existing, reason) then
+            name_retry[reason] = nil
+            known_reasons[reason] = true
+        else
+            need = true
+        end
+    end
+    if not need then
         return
     end
     local deadline = ngx.now() + 0.05
@@ -327,6 +381,7 @@ function remember_reasons(pending)
             known = known .. reason .. "\n"
             grew = true
         end
+        known_reasons[reason] = true
     end
     if grew then
         shared:set("m:reason-names", known)
@@ -463,7 +518,19 @@ local function log_decisions(old, list)
     end
 end
 
-local function publish(snap, snap_sig)
+local function sync_published_until(list)
+    local next_pub = {}
+    for i = 1, #(list or {}) do
+        local r = list[i]
+        if r.incident and not r.manual then
+            next_pub[r.incident] = math.floor(r.until_ts or 0)
+        end
+    end
+    published_until = next_pub
+end
+
+local function publish(snap, now)
+    now = now or ngx.now()
     local list = snap.list or {}
     for i = 1, #list do
         if not list[i].body_html then
@@ -482,11 +549,12 @@ local function publish(snap, snap_sig)
     end
     install(snap)
     box.ver = ver
-    sig = snap_sig or signature(snap)
+    sync_published_until(list)
+    sig = signature(snap, now)
     -- Dry run must not install kernel blocks. The HTTP request is still allowed.
     if cfg.export_path and not cfg.dry_run then
         local wrote, werr = export.write(
-            cfg.export_path, snap.list, ngx.now(), 0.9, cfg.trusted)
+            cfg.export_path, snap.list, now, 0.9, cfg.trusted)
         if not wrote then
             ngx.log(ngx.ERR, "surge: export failed: ", werr or "")
         end
@@ -755,28 +823,29 @@ local function restore_analyzer()
 end
 
 local function merge(merged)
-    maybe_rotate_secret(ngx.now())
+    local now = ngx.now()
+    maybe_rotate_secret(now)
     -- Before apply_ops: it appends queued blocks to box.list in place, and
     -- they must still count as new below.
     local old = unpublished_old or actions_of(box.list)
-    apply_ops(ngx.now())
+    apply_ops(now)
     -- Another leader may have saved a newer clock while this worker waited
     -- on the lease. Continue from that snapshot instead of overwriting it.
     restore_analyzer()
-    local snap = analyzer.run(an, merged, ngx.now(), box.list)
+    local snap = analyzer.run(an, merged, now, box.list)
     if not bench_mode and snap.mode ~= box.mode then
         ngx.log(ngx.NOTICE, string.format(
             "surge: mode %s, rps %.0f, baseline %.0f",
             snap.mode or "", snap.rps or 0, snap.mean or 0))
     end
-    local snap_sig = signature(snap)
+    local snap_sig = signature(snap, now)
     if bench_mode then
         -- Keep the decisions published for the benchmark. The analyzer
         -- would otherwise block the single load-generator address.
         box.mode = bench_mode
         box.sample = sample_of(bench_mode)
     elseif snap_sig ~= sig then
-        if publish(snap, snap_sig) then
+        if publish(snap, now) then
             unpublished_old = nil
             log_decisions(old, snap.list)
         else
@@ -799,7 +868,6 @@ local function merge(merged)
     -- The next start() continues this clock. Otherwise every reload spends
     -- the whole warmup with no automatic decisions.
     -- Rate and share history must survive together, including binary IP keys.
-    local now = ngx.now()
     if now - analyzer_saved_at < SAVE_EVERY then
         return
     end
@@ -892,7 +960,7 @@ local function tally_key(d, key, nbytes)
     if nbytes then
         topk.add_prefix(d.topk, key, nbytes, h1, 1, admit)
     else
-        topk.add(d.topk, key, 1, admit)
+        topk.add(d.topk, key, 1, admit, h1)
     end
 end
 
@@ -944,7 +1012,7 @@ local function observe(family, bin, fp_key, blocked_only, skip_ip)
     if not uri or uri == "" then
         return
     end
-    tally_key(state.uri, uri, #uri > 128 and 128 or nil)
+    tally_key(state.uri, uri, #uri >= 128 and 128 or nil)
     if fp_key and state.fp then
         tally_key(state.fp, fp_key)
     end
@@ -1049,6 +1117,23 @@ local function note_solved(bin)
     end
 end
 
+local function net_prefix(bin)
+    return sub(bin, 1, #bin >= 16 and 8 or 3)
+end
+
+local function same_net_prefix(pfx, bin)
+    local n = #bin >= 16 and 8 or 3
+    if #pfx ~= n or #bin < n then
+        return false
+    end
+    for i = 1, n do
+        if byte(pfx, i) ~= byte(bin, i) then
+            return false
+        end
+    end
+    return true
+end
+
 local function verified(bin)
     if cookie_checked then
         return cookie_pass
@@ -1060,7 +1145,7 @@ local function verified(bin)
         return false
     end
     local hit = pass_cache:get(value)
-    if hit and hit[1] == bin and hit[2] == secret_ver then
+    if hit and hit[2] == secret_ver and same_net_prefix(hit[1], bin) then
         cookie_pass = true
         return true
     end
@@ -1068,9 +1153,11 @@ local function verified(bin)
     cookie_pass = challenge.valid_value(value, bin, now,
         secret_cur, secret_prev, secret_ver, secret_prev_ver)
     if cookie_pass then
-        local left = (tonumber(value:match("^v1%.(%d+)")) or 0) - now
+        local dot = find(value, ".", 4, true)
+        local exp = dot and tonumber(sub(value, 4, dot - 1)) or 0
+        local left = exp - now
         if left > 0 then
-            pass_cache:set(value, { bin, secret_ver }, left < PASS_TTL and left or PASS_TTL)
+            pass_cache:set(value, { net_prefix(bin), secret_ver }, left < PASS_TTL and left or PASS_TTL)
         end
     end
     return cookie_pass
@@ -1354,14 +1441,14 @@ local function protect_inner()
     return nil
 end
 
-local function deny(dec)
+local function deny(dec, status_override)
     if cfg.on_block then
         pcall(cfg.on_block, dec)
     end
-    if dec.close then
+    if dec.close and not status_override then
         return ngx.exit(444)
     end
-    local status = dec.status or 403
+    local status = status_override or dec.status or 403
     ngx.status = status
     ngx.header["X-Surge-Incident"] = dec.incident
     if dec.reason_hdr and dec.reason_hdr ~= "" then
@@ -1384,18 +1471,32 @@ end
 
 local function feed_groups()
     local groups, parts = {}, {}
+    local cache = feed_rt.cache
     for i = 1, #cfg.feeds do
         local d = feeds.describe(cfg.feeds[i])
         local path = d.kind == "file" and d.path or feeds.list_path(cfg.feed_dir, d.name)
-        -- A saved remote list is always plain CIDR lines; d.format only
-        -- describes the source document.
-        local cidrs, sum = feeds.read_list(path,
-            d.kind == "file" and d.format or "cidr")
+        local fmt = d.kind == "file" and d.format or "cidr"
+        local sum, body = feeds.hash_file(path)
         local err = feeds.read_note(cfg.feed_dir, d.name)
+        local cidrs
+        if sum then
+            local hit = cache[d.name]
+            if hit and hit.path == path and hit.fmt == fmt and hit.sum == sum then
+                cidrs = hit.cidrs
+            else
+                -- A saved remote list is always plain CIDR lines; d.format only
+                -- describes the source document.
+                cidrs = feeds.read_list(path, fmt, body) or {}
+                cache[d.name] = { path = path, fmt = fmt, sum = sum, cidrs = cidrs }
+            end
+        else
+            cache[d.name] = nil
+            cidrs = {}
+        end
         groups[#groups + 1] = {
             name = d.name,
             allow = d.allow,
-            cidrs = cidrs or {},
+            cidrs = cidrs,
             error = err,
         }
         parts[#parts + 1] = d.name .. ":" .. tostring(sum or 0) .. ":" .. (err or "")
@@ -1551,6 +1652,13 @@ function _M.start(opts)
 
     local dict = config.open_dict(cfg.dict)
     shared = dict
+    published_until = {}
+    feed_rt.cache = {}
+    ja4_ok = nil
+    ngx_ssl = nil
+    reason_safe = {}
+    reason_safe_n = 0
+    known_reasons = {}
     box = empty_box()
     box.sample = cfg.params.sample
     allow4 = rule_trie(cfg.allow4)
@@ -1593,8 +1701,10 @@ function _M.start(opts)
 
     make_state(dict, id)
     incident_prefix = string.format("%x-%x-", state.pid, math.floor(ngx.now() * 1000))
-    an = analyzer.new(cfg.params, incident_prefix)
-    restore_analyzer()
+    if id == 0 then
+        an = analyzer.new(cfg.params, incident_prefix)
+        restore_analyzer()
+    end
     started = true
 
     ensure_secret()
@@ -1669,20 +1779,17 @@ function _M.protect()
         else
             tally("blocked", reason)
         end
-        if status then
-            dec = {
-                incident = dec.incident,
-                reason_hdr = dec.reason_hdr,
-                body_json = dec.body_json,
-                body_html = dec.body_html,
-                close = false,
-                status = status,
-            }
-        end
-        deny(dec)
+        deny(dec, status)
         return
     end
     tally("allowed")
+end
+
+local function early_accept(d)
+    if d.uri or d.reason == "heavy_hitter" then
+        return false
+    end
+    return d.action == "block" or d.close
 end
 
 local function early_hit(bin, family)
@@ -1696,17 +1803,29 @@ local function early_hit(bin, family)
         return nil
     end
     local trie = family == "v6" and box.trie6 or box.trie4
-    local dec = decisions.lookup(trie, bin, function(d)
-        if d.uri or d.reason == "heavy_hitter" then
-            return false
-        end
-        return d.action == "block" or d.close
-    end)
+    local dec = decisions.lookup(trie, bin, early_accept)
     if dec then
         return dec
     end
     local rep = family == "v6" and box.rep6 or box.rep4
     return ipdb.hit(rep, bin)
+end
+
+local function early_peer()
+    local ssl = ngx_ssl
+    if not ssl then
+        ssl = require "ngx.ssl"
+        ngx_ssl = ssl
+    end
+    local addr, typ = ssl.raw_client_addr()
+    if typ ~= "inet" and typ ~= "inet6" then
+        return nil
+    end
+    local family, bin = clientip.identity(addr)
+    if not family then
+        return nil
+    end
+    return early_hit(bin, family)
 end
 
 function _M.early()
@@ -1717,38 +1836,27 @@ function _M.early()
     if cfg.trusted[1] then
         return
     end
-    if ja4.available() then
-        local ok, val = pcall(ja4.capture)
-        if ok and type(val) == "string" then
+    local ok, dec = xpcall(early_peer, debug.traceback)
+    if not ok then
+        note_error(dec)
+        return
+    end
+    if dec then
+        if not cfg.dry_run then
+            return ngx.exit(ngx.ERROR)
+        end
+        log.limited("dry-early:" .. (dec.incident or ""), ngx.NOTICE,
+            "surge: dry-run would close the handshake for " .. (dec.incident or ""))
+    end
+    if ja4_ok == nil then
+        ja4_ok = ja4.available()
+    end
+    if ja4_ok then
+        local jok, val = pcall(ja4.capture)
+        if jok and type(val) == "string" then
             ngx.ctx.ja4 = val
         end
     end
-    local dec
-    local ok, err = xpcall(function()
-        local ssl = require "ngx.ssl"
-        local addr, typ = ssl.raw_client_addr()
-        if typ ~= "inet" and typ ~= "inet6" then
-            return
-        end
-        local family, bin = clientip.identity(addr)
-        if not family then
-            return
-        end
-        dec = early_hit(bin, family)
-    end, debug.traceback)
-    if not ok then
-        note_error(err)
-        return
-    end
-    if not dec then
-        return
-    end
-    if cfg.dry_run then
-        log.limited("dry-early:" .. (dec.incident or ""), ngx.NOTICE,
-            "surge: dry-run would close the handshake for " .. (dec.incident or ""))
-        return
-    end
-    return ngx.exit(ngx.ERROR)
 end
 
 local function norm_authority(scheme, auth)
