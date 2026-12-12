@@ -408,6 +408,19 @@ function _M.run(ctx, merged, now, previous)
 
     local touched = {}
     local shares_seeded = next(ctx.shares) ~= nil
+    local fp_shares_seeded = false
+    local host_shares_seeded = false
+    for id in pairs(ctx.shares) do
+        local pfx = id:sub(1, 2)
+        if pfx == "f\0" then
+            fp_shares_seeded = true
+        elseif pfx == "h\0" then
+            host_shares_seeded = true
+        end
+        if fp_shares_seeded and host_shares_seeded then
+            break
+        end
+    end
     local caught_ip_share = 0
     local caught_by_s4 = {}
     local caught_fp_share = 0
@@ -459,8 +472,9 @@ function _M.run(ctx, merged, now, previous)
 
             -- Judge against the baseline from before this tick. Fingerprints
             -- also learn in elevated mode. Attack must not teach a bot's share
-            -- as normal, and post-warmup new IPs/subnets above abs_share must
-            -- not self-seed a floor > 1.0 that grants permanent immunity.
+            -- as normal, and post-warmup new keys above abs_share (IPs/subnets
+            -- once shares are seeded, or fingerprints once fingerprint shares
+            -- are seeded) must not self-seed a floor > 1.0 that grants immunity.
             local seeded_now = false
             local floor = math.max(p.abs_share, (base or 0) * p.multiplier)
             if ctx.attack_fp[id] then
@@ -469,9 +483,11 @@ function _M.run(ctx, merged, now, previous)
             local learn = not loud and prior == 0
             -- A host is judged on its rise, not on this floor.
             local over = dim ~= "h" and raw_share > floor
-            local post_warmup_ip = not warming and seeded_before and shares_seeded
-                and (dim == "i4" or dim == "s4" or dim == "s6")
-            if (base ~= nil or post_warmup_ip)
+            local post_warmup_key = not warming and seeded_before and (
+                (shares_seeded and (dim == "i4" or dim == "s4" or dim == "s6"))
+                or (fp_shares_seeded and dim == "f")
+            )
+            if (base ~= nil or post_warmup_key)
                 and (over or (st and st.stage ~= "observe"))
             then
                 learn = false
@@ -479,11 +495,12 @@ function _M.run(ctx, merged, now, previous)
             if dim == "f" then
                 if mode == "attack" then
                     learn = false
-                    -- First sight during the attack. Under half the window
-                    -- is a browser, not one toolkit: remember the share with
-                    -- a Tight cap so a partial first bot tick cannot buy 200%
+                    -- First sight during the attack when normal mode had no
+                    -- fingerprint baseline yet. Under half the window is a
+                    -- browser, not one toolkit: remember the share with a
+                    -- tight cap so a partial first bot tick cannot buy 200%
                     -- immunity on the next tick.
-                    if base == nil and raw_share <= 0.5 then
+                    if base == nil and not fp_shares_seeded and raw_share <= 0.5 then
                         ctx.shares[id] = raw_share
                         ctx.attack_fp[id] = true
                         seeded_now = true
@@ -494,8 +511,18 @@ function _M.run(ctx, merged, now, previous)
             end
             if learn then
                 if base == nil then
-                    ctx.shares[id] = raw_share
-                    seeded_now = true
+                    if dim == "h" and not warming and seeded_before
+                        and host_shares_seeded
+                        and raw_share >= (p.host_share_rise or 0.25)
+                    then
+                        -- A new/idle host jumping past host_share_rise on a
+                        -- partial normal tick must not jump-seed 1.0 and hide
+                        -- the next tick's host_surge; ease it in from 0.
+                        ctx.shares[id] = alpha * raw_share
+                    else
+                        ctx.shares[id] = raw_share
+                        seeded_now = true
+                    end
                 else
                     ctx.shares[id] = base + alpha * (raw_share - base)
                 end
@@ -610,6 +637,9 @@ function _M.run(ctx, merged, now, previous)
     for id, st in pairs(ctx.states) do
         if not touched[id] and not manual_ids[id] then
             if from_prev[id] then
+                if mode == "normal" and id:sub(1, 2) == "h\0" then
+                    st.until_ts = now
+                end
                 escalation.step(st, false, 0, p, now, nil)
                 hold(id, st)
             else

@@ -719,6 +719,35 @@ describe("analyzer", function()
         assert(find(snap.list, "victim.io") == nil, "site decision outlived the surge")
     end)
 
+    it("ends a site decision when the surge ends even if the site goes completely idle", function()
+        local p = params()
+        p.ttl_base = 600
+        p.ttl_max = 600
+        p.cooldown = 5
+        local ctx = analyzer.new(p)
+        local now = 0
+        local snap
+        for _ = 1, 80 do
+            now = now + 0.25
+            snap = analyzer.run(ctx, sites(10), now, snap and snap.list)
+        end
+        for _ = 1, 12 do
+            now = now + 0.25
+            snap = analyzer.run(ctx, sites(8000), now, snap and snap.list)
+        end
+        assert(find(snap.list, "victim.io", "challenge"), "no site challenge")
+        -- Traffic stops completely (empty window): victim.io is absent from merged.h.
+        for _ = 1, 120 do
+            now = now + 0.25
+            snap = analyzer.run(ctx, empty(), now, snap and snap.list)
+            if snap.mode == "normal" then
+                break
+            end
+        end
+        assert(snap.mode == "normal", snap.mode)
+        assert(find(snap.list, "victim.io") == nil, "idle site decision outlived the surge")
+    end)
+
     it("does not judge a key on one sampled request", function()
         local ctx = analyzer.new(params())
         local one, three = "\10\9\9\1", "\10\9\9\3"
@@ -998,5 +1027,136 @@ describe("analyzer", function()
         local kept = find(idle.list, attacker, "block")
         assert(kept and kept.manual and kept.incident == "srg-man",
             "idle hold overwrote shorter manual block with older auto state")
+    end)
+
+    it("does not let a post-warmup botnet fingerprint self-seed on an elevated or partial tick", function()
+        local p = require("resty.surge.presets").copy("balanced")
+        local ctx = analyzer.new(p)
+        -- Baseline mean 400 rps, sigma 40: 576 rps is elevated (>520, <600), 1400 is attack.
+        baseline.restore(ctx.baseline, {
+            mean = 400, var = 40 * 40, mode = "normal", seeded = true,
+            started_at = 0, updated_at = 1000, decay = 0,
+        }, 1000)
+        -- Normal traffic seeds legitimate browser fingerprints.
+        local legit_fps = {}
+        for i = 1, 10 do
+            local k = "1GET11browser" .. i
+            legit_fps[k] = { key = k, count = 10, error = 0 }
+        end
+        analyzer.run(ctx, {
+            i4 = { [nat] = { key = nat, count = 10, error = 0 } },
+            f = legit_fps,
+            u = { ["/"] = { key = "/", count = 100, error = 0 } },
+            _totals = { i4 = 100, f = 100, u = 100 },
+        }, 1000.25, nil)
+
+        local bot = "1GET11botnet99"
+        -- Tick 1: botnet ramps up mid-tick -> elevated mode (576 rps), 30.5% share.
+        local f1 = { [bot] = { key = bot, count = 44, error = 0 } }
+        for k, v in pairs(legit_fps) do f1[k] = v end
+        local snap = analyzer.run(ctx, {
+            i4 = { [nat] = { key = nat, count = 10, error = 0 } },
+            f = f1,
+            u = { ["/login"] = { key = "/login", count = 44, error = 0 }, ["/"] = { key = "/", count = 100, error = 0 } },
+            _totals = { i4 = 144, f = 144, u = 144 },
+        }, 1000.50, nil)
+        assert(snap.mode == "elevated", "expected elevated mode, got " .. tostring(snap.mode))
+        assert(ctx.shares["f\0" .. bot] == nil, "botnet fingerprint self-seeded during elevated tick")
+
+        -- Subsequent ticks: full-speed /login flood (1000 rps bot + 400 rps legit).
+        local f2 = { [bot] = { key = bot, count = 250, error = 0 } }
+        for k, v in pairs(legit_fps) do f2[k] = v end
+        for i = 3, 18 do
+            snap = analyzer.run(ctx, {
+                i4 = { [nat] = { key = nat, count = 10, error = 0 } },
+                f = f2,
+                u = { ["/login"] = { key = "/login", count = 250, error = 0 }, ["/"] = { key = "/", count = 100, error = 0 } },
+                _totals = { i4 = 350, f = 350, u = 350 },
+            }, 1000 + i * 0.25, snap and snap.list)
+        end
+        local rec = find(snap.list, bot, "block")
+        assert(rec, "botnet fingerprint was not blocked after elevated first tick")
+        assert(rec.uri == "/login", "expected /login scope, got " .. tostring(rec.uri))
+        for k in pairs(legit_fps) do
+            assert(find(snap.list, k) == nil, "legit browser " .. k .. " was falsely flagged")
+        end
+    end)
+
+    it("does not grant attack_fp immunity to an unseen sub-50% botnet once normal fingerprints are seeded", function()
+        local p = require("resty.surge.presets").copy("balanced")
+        local ctx = analyzer.new(p)
+        baseline.restore(ctx.baseline, {
+            mean = 400, var = 40 * 40, mode = "normal", seeded = true,
+            started_at = 0, updated_at = 1000, decay = 0,
+        }, 1000)
+        local legit_fps = {}
+        for i = 1, 10 do
+            local k = "1GET11browser" .. i
+            legit_fps[k] = { key = k, count = 10, error = 0 }
+        end
+        analyzer.run(ctx, {
+            i4 = { [nat] = { key = nat, count = 10, error = 0 } },
+            f = legit_fps,
+            u = { ["/"] = { key = "/", count = 100, error = 0 } },
+            _totals = { i4 = 100, f = 100, u = 100 },
+        }, 1000.25, nil)
+
+        -- Botnet enters straight into attack at 44% share (80/180 = 720 rps total).
+        local bot = "1GET11sub50bot"
+        local f = { [bot] = { key = bot, count = 80, error = 0 } }
+        for k, v in pairs(legit_fps) do f[k] = v end
+        local snap
+        for i = 2, 20 do
+            snap = analyzer.run(ctx, {
+                i4 = { [nat] = { key = nat, count = 10, error = 0 } },
+                f = f,
+                u = { ["/login"] = { key = "/login", count = 80, error = 0 }, ["/"] = { key = "/", count = 100, error = 0 } },
+                _totals = { i4 = 180, f = 180, u = 180 },
+            }, 1000 + i * 0.25, snap and snap.list)
+        end
+        assert(snap.mode == "attack")
+        assert(find(snap.list, bot, "block"), "44% botnet fingerprint escaped via attack_fp")
+        for k in pairs(legit_fps) do
+            assert(find(snap.list, k) == nil, "legit browser " .. k .. " was falsely flagged")
+        end
+    end)
+
+    it("does not let a new host jump-seed 1.0 on a partial normal tick before host_surge", function()
+        local p = require("resty.surge.presets").copy("balanced")
+        local ctx = analyzer.new(p)
+        -- Baseline mean 300 rps, sigma 180 -> elev_line = 840 rps.
+        baseline.restore(ctx.baseline, {
+            mean = 300, var = 180 * 180, mode = "normal", seeded = true,
+            started_at = 0, updated_at = 1000, decay = 0,
+        }, 1000)
+        -- Prior normal traffic seeded existing hosts.
+        analyzer.run(ctx, {
+            i4 = { [nat] = { key = nat, count = 10, error = 0 } },
+            h = { ["site1.test"] = { key = "site1.test", count = 50, error = 0 },
+                  ["site2.test"] = { key = "site2.test", count = 50, error = 0 } },
+            _totals = { i4 = 100, h = 100 },
+        }, 1000.25, nil)
+
+        -- Tick 1: partial flood hits brand-new victim.test at 800 rps (below elev_line, mode stays normal).
+        local snap = analyzer.run(ctx, {
+            i4 = {},
+            h = { ["victim.test"] = { key = "victim.test", count = 200, error = 0 } },
+            _totals = { i4 = 200, h = 200 },
+        }, 1000.50, nil)
+        assert(snap.mode == "normal")
+        assert((ctx.shares["h\0victim.test"] or 0) < 0.05,
+            "new host jump-seeded share=" .. tostring(ctx.shares["h\0victim.test"]))
+
+        -- Subsequent ticks: full flood at 1600 rps triggers attack + host_surge challenge.
+        for i = 3, 8 do
+            snap = analyzer.run(ctx, {
+                i4 = {},
+                h = { ["victim.test"] = { key = "victim.test", count = 400, error = 0 } },
+                _totals = { i4 = 400, h = 400 },
+            }, 1000 + i * 0.25, snap and snap.list)
+        end
+        assert(snap.mode == "attack")
+        assert(find(snap.list, "victim.test", "challenge"),
+            "victim.test escaped host_surge after partial normal tick")
     end)
 end)
